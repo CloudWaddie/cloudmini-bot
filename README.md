@@ -1,11 +1,11 @@
 # cloudmini-bot
 
-Non-sequential, multimodal Discord bot for **CloudMini 3.x**, packaged as a zero-exposed-port Docker worker for **Coolify**. The CloudMini endpoint accepts the existing `waddie/cloudmini-3.2-FP8` alias for 3.3.
+Non-sequential, multimodal Discord bot for **cloudmini 3.x**, packaged as a zero-exposed-port Docker worker for **Coolify**. The cloudmini endpoint accepts the existing `waddie/cloudmini-3.2-FP8` alias for 3.3.
 
 ## Features
 
 - **Native non-sequential group-chat timeline:** Coalesces rapid bursts into `[+Xs] [mK] author (replying to mJ): content` blocks with rolling context bounds (`MAX_HISTORY_TURNS`, `MAX_PROMPT_CHARS`).
-- **Native CloudMini tools:**
+- **Native cloudmini tools:**
   - `react(message_id, emoji)` — resolves explicit visible IDs, author names and reply links. Ambiguous names or missing targets are skipped. Silence ticks and explicit self-reaction requests can target the last bot bubble.
   - `edit_message(message_id, new_content)` — edits one of its own previous messages (ownership-enforced).
   - `ignore()` — stays silent when a side conversation doesn't need a reply, without flashing a ghost typing indicator in `SHOW_TYPING=smart` mode.
@@ -32,6 +32,7 @@ Non-sequential, multimodal Discord bot for **CloudMini 3.x**, packaged as a zero
 | `CLOUDMINI_API_URL` | Yes | `https://cloudmini.cloudwaddie.com/v1` | Aliases: `OPENAI_BASE_URL`, `API_URL` (trailing `/v1` optional) |
 | `CLOUDMINI_API_KEY` | Yes | — | Aliases: `OPENAI_API_KEY`, `API_KEY` |
 | `CLOUDMINI_MODEL` | No | `waddie/cloudmini-3.2-FP8` | Aliases: `OPENAI_MODEL`, `MODEL` |
+| `SYSTEM_PROMPT` | No | *(blank)* | Defaults to `cloudmini`, also called `mini`, made by `cloudwaddie`. A custom prompt replaces this identity. |
 | `RESPOND_MODE` | No | `ambient` | `ambient` (full group chat) or `mention` (`@mention` / replies / DMs only) |
 | `ALLOWED_CHANNEL_IDS` | No | *(all visible)* | Comma-separated channel IDs (threads inherit parent channel ID) |
 | `ALLOWED_GUILD_IDS` | No | *(all visible)* | Comma-separated server IDs |

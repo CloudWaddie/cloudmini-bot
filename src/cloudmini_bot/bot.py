@@ -772,7 +772,7 @@ class CloudMiniBot(discord.Client):
         return False
 
     def _register_slash_commands(self) -> None:
-        @self.tree.command(name="reset", description="Clear CloudMini's rolling memory for this channel")
+        @self.tree.command(name="reset", description="Clear cloudmini's rolling memory for this channel")
         async def cmd_reset(interaction: discord.Interaction) -> None:
             if interaction.channel is None:
                 await interaction.response.send_message("No active channel.", ephemeral=True)
@@ -787,7 +787,7 @@ class CloudMiniBot(discord.Client):
                 rt.silence_count = 0
             await interaction.response.send_message("Cleared channel context.", ephemeral=True)
 
-        @self.tree.command(name="mode", description="Switch CloudMini between ambient group-chat and mention-only")
+        @self.tree.command(name="mode", description="Switch cloudmini between ambient group-chat and mention-only")
         @app_commands.describe(mode="ambient = full group chat with react/ignore; mention = @mentions/replies only")
         @app_commands.choices(
             mode=[
@@ -813,7 +813,7 @@ class CloudMiniBot(discord.Client):
                 rt.cancel_silence()
             await interaction.response.send_message(f"Channel mode set to **{rt.mode}**.", ephemeral=True)
 
-        @self.tree.command(name="status", description="Show CloudMini model, mode, and channel stats")
+        @self.tree.command(name="status", description="Show cloudmini model, mode, and channel stats")
         async def cmd_status(interaction: discord.Interaction) -> None:
             cid = interaction.channel.id if interaction.channel else 0
             rt = self._get_runtime(cid)
@@ -830,7 +830,7 @@ class CloudMiniBot(discord.Client):
             ]
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-        @self.tree.command(name="ping", description="Check CloudMini API connectivity and latency")
+        @self.tree.command(name="ping", description="Check cloudmini API connectivity and latency")
         async def cmd_ping(interaction: discord.Interaction) -> None:
             await interaction.response.defer(ephemeral=True)
             ok, ms, models, detail = await self.llm.health_check()

@@ -13,6 +13,7 @@ Only allow channels where participants consent to forwarding messages and images
   - `edit_message(message_id, new_content)` — edits one of its own previous messages (ownership-enforced).
   - `ignore()` — stays silent when a side conversation doesn't need a reply, without flashing a ghost typing indicator in `SHOW_TYPING=smart` mode.
   - Supports both OpenAI structured `tool_calls` (vLLM `--tool-call-parser gemma4`) and a raw Gemma 4 `<|tool_call>...<tool_call|>` fallback parser.
+- **Native replies:** The first bubble replies without pinging the author. In a burst it targets the latest direct mention or reply to mini, otherwise the newest message. Later bubbles and silence follow-ups are sent without repeating the reference.
 - **Human-paced multi-bubble delivery:** Splits casual multi-line replies into separate Discord messages with typing indicators between them (`SPLIT_NEWLINE_BUBBLES=true`), while preserving code blocks and markdown lists intact.
 - **Silence continuation & double-texting:** Sends `[+Xs] (no new messages)` after speaking or reacting (up to `MAX_SILENCE_FOLLOWUPS`, cancelled immediately when any human starts typing or sends a message).
 - **Multimodal vision:** Downloads and resizes image attachments/embeds (including first-frame animated GIFs) with Pillow and sends at most 1 active image per request to stay within vLLM's `image: 1` limit.

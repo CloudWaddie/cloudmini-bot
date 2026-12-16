@@ -630,11 +630,13 @@ class CloudMiniBot(discord.Client):
         if not cleaned:
             return False
 
-        reply_target: discord.Message | None = None
+        reply_target = None
         if trigger_burst:
-            direct = [m for m in trigger_burst if m.mentioned_bot or m.replied_to_bot]
-            if direct and len(trigger_burst) > 1:
-                reply_target = rt.discord_messages.get(direct[-1].discord_id)
+            target = next(
+                (m for m in reversed(trigger_burst) if m.mentioned_bot or m.replied_to_bot),
+                trigger_burst[-1],
+            )
+            reply_target = discord.MessageReference(message_id=target.discord_id, channel_id=rt.channel_id)
 
         bubbles = split_message_bubbles(
             cleaned,
@@ -796,4 +798,4 @@ class CloudMiniBot(discord.Client):
             answer = f"api reachable in {ms:.0f} ms" if ok else "api unavailable"
         else:
             answer = "usage: !mini reset, mode ambient, mode mention, status or ping"
-        await message.channel.send(answer, allowed_mentions=SAFE_MENTIONS)
+        await message.channel.send(answer, reference=message, mention_author=False, allowed_mentions=SAFE_MENTIONS)

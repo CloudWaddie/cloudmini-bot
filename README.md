@@ -35,7 +35,7 @@ Use a separate secret store. Do not supply `DISCORD_TOKEN` or `DISCORD_BOT_TOKEN
 | `CLOUDMINI_API_URL` | Yes | `https://cloudmini.cloudwaddie.com/v1` | Aliases: `OPENAI_BASE_URL`, `API_URL` (trailing `/v1` optional) |
 | `CLOUDMINI_API_KEY` | Yes | — | Aliases: `OPENAI_API_KEY`, `API_KEY` |
 | `CLOUDMINI_MODEL` | No | `waddie/cloudmini-3.2-FP8` | Aliases: `OPENAI_MODEL`, `MODEL` |
-| `SYSTEM_PROMPT` | No | *(blank)* | Defaults to `cloudmini`, also called `mini`, made by `cloudwaddie`. A custom prompt replaces this identity. |
+| `SYSTEM_PROMPT` | No | *(blank)* | No system message unless you explicitly supply a prompt. |
 | `RESPOND_MODE` | No | `ambient` | `ambient` (full group chat) or `mention` (servers and group DMs require an @mention or reply to mini; one-on-one DMs do not) |
 | `ALLOWED_CHANNEL_IDS` | Yes | — | Exact comma-separated channel IDs, including individual threads and DMs |
 | `ALLOWED_GUILD_IDS` | No | *(all visible)* | Comma-separated server IDs |

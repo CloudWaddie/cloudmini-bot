@@ -711,9 +711,16 @@ class CloudMiniBot(discord.Client):
             target_id = rt.reaction_target(str(tc.arguments.get("message_id", "")), trigger_burst)
             emoji = normalize_reaction_emoji(str(tc.arguments.get("emoji", "")))
             tracked = rt.timeline.resolve_message(target_id) if target_id else None
+            if not trigger_burst and tracked is None:
+                rt.timeline.discard_silence_tick()
+                return False
             if emoji is None or tracked is None:
                 logger.debug("Skipping invalid react target=%r emoji=%r", target_id, tc.arguments.get("emoji"))
                 rt.timeline.record_assistant_tool_call("react", tc.arguments, tool_result="ignored")
+                return False
+            auto_self = tracked.is_self and not any(_REACTION_RE.search(m.content) for m in trigger_burst or ())
+            if auto_self and not rt.timeline.allows_auto_self_reaction(tracked, emoji):
+                rt.timeline.discard_silence_tick()
                 return False
             dmsg = rt.discord_messages.get(tracked.discord_id)
             if dmsg is None:
@@ -721,6 +728,8 @@ class CloudMiniBot(discord.Client):
                 return False
             try:
                 await dmsg.add_reaction(emoji)
+                if auto_self:
+                    rt.timeline.record_auto_self_reaction(emoji)
                 logger.info("Channel %d tool: react(%s -> %s, %s)", rt.channel_id, target_id, tracked.short_id, emoji)
                 rt.timeline.record_assistant_tool_call(
                     "react",

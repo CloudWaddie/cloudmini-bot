@@ -7,6 +7,7 @@ Non-sequential, multimodal Discord bot for **cloudmini 3.x**, packaged as a zero
 - **Native non-sequential group-chat timeline:** Coalesces rapid bursts into `[+Xs] [mK] author (replying to mJ): content` blocks with rolling context bounds (`MAX_HISTORY_TURNS`, `MAX_PROMPT_CHARS`).
 - **Native cloudmini tools:**
   - `react(message_id, emoji)` — resolves explicit visible IDs, author names and reply links. Ambiguous names or missing targets are skipped. Silence ticks and explicit self-reaction requests can target the last bot bubble.
+  - Automatic self-reactions are limited per channel to one per five bot replies. 💀 is eligible immediately; other emoji require 20 replies before the first and between uses. A multi-bubble reply counts once. Explicit requests and reactions to people are exempt.
   - `edit_message(message_id, new_content)` — edits one of its own previous messages (ownership-enforced).
   - `ignore()` — stays silent when a side conversation doesn't need a reply, without flashing a ghost typing indicator in `SHOW_TYPING=smart` mode.
   - Supports both OpenAI structured `tool_calls` (vLLM `--tool-call-parser gemma4`) and a raw Gemma 4 `<|tool_call>...<tool_call|>` fallback parser.

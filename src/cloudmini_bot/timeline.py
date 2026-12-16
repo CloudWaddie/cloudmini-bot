@@ -22,6 +22,8 @@ DISCORD_CUSTOM_EMOJI_RE = re.compile(r"<a?:([a-zA-Z0-9_]{1,32}):\d+>")
 SHORTCODE_EMOJI_RE = re.compile(r"(?<!\S):([a-zA-Z0-9_]{2,32}):(?!\S)")
 CODE_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
 MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+SELF_REACTION_GAP = 5
+OTHER_SELF_REACTION_GAP = 20
 CONTEXT_ANCHOR_RE = re.compile(
     r"\b(?:remember (?:that |our |my |the )|small change|correction:|actually[, ]|moved to |changed to |is now )",
     re.IGNORECASE,
@@ -111,6 +113,9 @@ class ChannelTimeline:
         self._by_discord_id: dict[int, TrackedMessage] = {}
         self._last_bot_short_id: str | None = None
         self._last_human_short_id: str | None = None
+        self._reply_count = 0
+        self._next_self_reaction = 1
+        self._next_other_self_reaction = OTHER_SELF_REACTION_GAP
 
     @property
     def turn_count(self) -> int:
@@ -138,6 +143,9 @@ class ChannelTimeline:
         self._by_discord_id.clear()
         self._last_bot_short_id = None
         self._last_human_short_id = None
+        self._reply_count = 0
+        self._next_self_reaction = 1
+        self._next_other_self_reaction = OTHER_SELF_REACTION_GAP
 
     def _next_short_id(self) -> str:
         self._seq += 1
@@ -248,6 +256,21 @@ class ChannelTimeline:
             self._messages = self._before_silence
             self._before_silence = None
 
+    def allows_auto_self_reaction(self, target: TrackedMessage, emoji: str) -> bool:
+        if not self._before_silence or target is not self.last_bot_message:
+            return False
+        previous = self._before_silence[-1]
+        if previous["role"] != "assistant" or not previous.get("content"):
+            return False
+        if self._reply_count < self._next_self_reaction:
+            return False
+        return emoji.rstrip("\ufe0f") == "💀" or self._reply_count >= self._next_other_self_reaction
+
+    def record_auto_self_reaction(self, emoji: str) -> None:
+        self._next_self_reaction = self._reply_count + SELF_REACTION_GAP
+        if emoji.rstrip("\ufe0f") != "💀":
+            self._next_other_self_reaction = self._reply_count + OTHER_SELF_REACTION_GAP
+
     def record_assistant_text(
         self,
         content: str,
@@ -284,6 +307,8 @@ class ChannelTimeline:
             self._last_bot_short_id = short_id
             bubbles.append(tracked)
 
+        if bubbles:
+            self._reply_count += 1
         self._messages.append({"role": "assistant", "content": content, "_entries": bubbles or [content], "_time": ts})
         self.trim()
         return tracked

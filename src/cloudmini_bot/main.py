@@ -21,6 +21,7 @@ def configure_logging(level_name: str) -> None:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("discord").setLevel(logging.WARNING)
 
 
 async def _run(config: BotConfig) -> None:
@@ -55,7 +56,7 @@ async def _run(config: BotConfig) -> None:
 
 def main() -> None:
     try:
-        config = BotConfig.from_env()
+        config = BotConfig.from_account_env()
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc

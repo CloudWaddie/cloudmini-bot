@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cloudmini-bot"
 version = "1.0.0"
-description = "Non-sequential multimodal Discord bot for CloudMini 3.x"
+description = "Isolated cloudmini 3.x client for a dedicated Discord account"
 requires-python = ">=3.12"
 dependencies = [
-    "discord.py>=2.4.0,<3.0",
+    "discord.py-self==2.1.0",
     "httpx>=0.28.0,<1.0",
     "Pillow>=11.0.0,<13.0",
 ]

@@ -1,4 +1,4 @@
-"""Discord client implementing CloudMini 3.2 non-sequential group-chat behavior."""
+"""Dedicated account client for cloudmini group chat."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import Any
 
 import discord
 import httpx
-from discord import app_commands
 
 from .config import BotConfig
 from .llm import CloudMiniClient, LLMResult, ParsedToolCall
@@ -23,7 +22,7 @@ logger = logging.getLogger(__name__)
 SAFE_MENTIONS = discord.AllowedMentions(
     everyone=False,
     roles=False,
-    users=True,
+    users=False,
     replied_user=False,
 )
 
@@ -231,13 +230,7 @@ class ChannelRuntime:
 
 class CloudMiniBot(discord.Client):
     def __init__(self, config: BotConfig) -> None:
-        intents = discord.Intents.default()
-        intents.message_content = True
-        intents.messages = True
-        intents.guilds = True
-        intents.dm_messages = True
-        intents.typing = True
-        super().__init__(intents=intents, allowed_mentions=SAFE_MENTIONS)
+        super().__init__(allowed_mentions=SAFE_MENTIONS, chunk_guilds_at_startup=False, max_messages=None)
 
         self.config = config
         self.llm = CloudMiniClient(config)
@@ -247,11 +240,9 @@ class CloudMiniBot(discord.Client):
             timeout=httpx.Timeout(connect=15.0, read=25.0, write=15.0, pool=15.0),
             follow_redirects=True,
         )
-        self.tree = app_commands.CommandTree(self)
         self._channels: dict[int, ChannelRuntime] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._last_latency_ms: float | None = None
-        self._register_slash_commands()
 
     def _get_runtime(self, channel_id: int) -> ChannelRuntime:
         rt = self._channels.get(channel_id)
@@ -275,16 +266,11 @@ class CloudMiniBot(discord.Client):
         return task
 
     def _is_channel_allowed(self, channel: discord.abc.Messageable, guild: discord.Guild | None) -> bool:
+        if (self.config.account_id or self.config.allowed_channel_ids) and channel.id not in self.config.allowed_channel_ids:
+            return False
         if guild is None:
             return self.config.allow_dms
-        if self.config.allowed_guild_ids and guild.id not in self.config.allowed_guild_ids:
-            return False
-        if self.config.allowed_channel_ids:
-            cid = getattr(channel, "id", None)
-            parent_id = getattr(channel, "parent_id", None)
-            if cid not in self.config.allowed_channel_ids and parent_id not in self.config.allowed_channel_ids:
-                return False
-        return True
+        return not self.config.allowed_guild_ids or guild.id in self.config.allowed_guild_ids
 
     def _extract_image_sources(self, message: discord.Message) -> tuple[list[Any], list[tuple[str, str]]]:
         if not self.config.enable_vision:
@@ -321,17 +307,13 @@ class CloudMiniBot(discord.Client):
         return text
 
     async def setup_hook(self) -> None:
-        if self.config.sync_slash_commands:
-            try:
-                synced = await self.tree.sync()
-                logger.info("Synced %d slash command(s)", len(synced))
-            except Exception as exc:
-                logger.warning("Slash command sync failed: %s", exc)
+        if not self.config.allowed_channel_ids or self.user is None or self.user.id != self.config.account_id or self.user.bot:
+            raise RuntimeError("Expected the configured dedicated user account and a nonempty channel allowlist")
 
     async def on_ready(self) -> None:
         assert self.user is not None
         logger.info(
-            "CloudMini bot online as %s (%d) | config=%s",
+            "cloudmini account online as %s (%d) | config=%s",
             self.user,
             self.user.id,
             self.config.redacted_summary(),
@@ -357,7 +339,7 @@ class CloudMiniBot(discord.Client):
         user: discord.User | discord.Member,
         when: Any,
     ) -> None:
-        if user.bot:
+        if user.bot or (self.user is not None and user.id == self.user.id):
             return
         cid = getattr(channel, "id", None)
         if cid is None:
@@ -369,11 +351,17 @@ class CloudMiniBot(discord.Client):
         rt.cancel_silence()
 
     async def on_message(self, message: discord.Message) -> None:
-        if message.author.bot:
+        if message.author.bot or getattr(message, "webhook_id", None) is not None:
+            return
+        if getattr(message, "type", discord.MessageType.default) not in (discord.MessageType.default, discord.MessageType.reply):
             return
         if self.user is not None and message.author.id == self.user.id:
             return
         if not self._is_channel_allowed(message.channel, message.guild):
+            return
+        if message.content.strip().lower().split(maxsplit=1)[:1] == ["!mini"]:
+            if message.author.id == self.config.control_user_id:
+                await self._handle_control(message)
             return
 
         rt = self._get_runtime(message.channel.id)
@@ -780,77 +768,32 @@ class CloudMiniBot(discord.Client):
 
         return False
 
-    def _register_slash_commands(self) -> None:
-        @self.tree.command(name="reset", description="Clear cloudmini's rolling memory for this channel")
-        async def cmd_reset(interaction: discord.Interaction) -> None:
-            if interaction.channel is None:
-                await interaction.response.send_message("No active channel.", ephemeral=True)
-                return
-            rt = self._get_runtime(interaction.channel.id)
+    async def _handle_control(self, message: discord.Message) -> None:
+        command = message.content.strip().lower().split()[1:]
+        rt = self._get_runtime(message.channel.id)
+        if command == ["reset"]:
+            rt.cancel_debounce()
+            rt.cancel_silence()
             async with rt.lock:
                 rt.cancel_debounce()
                 rt.cancel_silence()
                 rt.pending.clear()
+                rt.needs_followup_turn = False
                 rt.discord_messages.clear()
                 rt.timeline.reset()
                 rt.silence_count = 0
-            await interaction.response.send_message("Cleared channel context.", ephemeral=True)
-
-        @self.tree.command(name="mode", description="Switch cloudmini between ambient group-chat and mention-only")
-        @app_commands.describe(mode="ambient = full group chat with react/ignore; mention = @mentions/replies only")
-        @app_commands.choices(
-            mode=[
-                app_commands.Choice(name="ambient (group chat)", value="ambient"),
-                app_commands.Choice(name="mention (@mentions & replies only)", value="mention"),
-            ]
-        )
-        async def cmd_mode(interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
-            if interaction.channel is None:
-                await interaction.response.send_message("No active channel.", ephemeral=True)
-                return
-            if interaction.guild is not None and isinstance(interaction.user, discord.Member):
-                perms = interaction.user.guild_permissions
-                if not (perms.manage_channels or perms.manage_guild or perms.administrator):
-                    await interaction.response.send_message(
-                        "You need Manage Channels permission to change bot mode here.",
-                        ephemeral=True,
-                    )
-                    return
-            rt = self._get_runtime(interaction.channel.id)
-            rt.mode = mode.value
+            answer = "cleared channel context"
+        elif len(command) == 2 and command[0] == "mode" and command[1] in {"ambient", "mention"}:
+            rt.mode = command[1]
             if rt.mode == "mention":
                 rt.cancel_silence()
-            await interaction.response.send_message(f"Channel mode set to **{rt.mode}**.", ephemeral=True)
-
-        @self.tree.command(name="status", description="Show cloudmini model, mode, and channel stats")
-        async def cmd_status(interaction: discord.Interaction) -> None:
-            cid = interaction.channel.id if interaction.channel else 0
-            rt = self._get_runtime(cid)
-            lat = f"{self._last_latency_ms:.0f} ms" if self._last_latency_ms is not None else "n/a"
-            tools_s = "on" if self.config.enable_tools else "off"
-            vis_s = "on" if self.config.enable_vision else "off"
-            sil_s = "on" if self.config.enable_silence_followup else "off"
-            lines = [
-                f"**Model:** `{self.config.model}`",
-                f"**Mode:** `{rt.mode}`",
-                f"**Tools:** `{tools_s}` | **Vision:** `{vis_s}` | **Silence loop:** `{sil_s}`",
-                f"**Channel turns in memory:** `{rt.timeline.turn_count}`",
-                f"**Last API latency:** `{lat}`",
-            ]
-            await interaction.response.send_message("\n".join(lines), ephemeral=True)
-
-        @self.tree.command(name="ping", description="Check cloudmini API connectivity and latency")
-        async def cmd_ping(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(ephemeral=True)
-            ok, ms, models, detail = await self.llm.health_check()
-            if ok:
-                model_note = ", ".join(models[:4]) if models else self.config.model
-                await interaction.followup.send(
-                    f"API reachable in **{ms:.0f} ms** (`{model_note}`).",
-                    ephemeral=True,
-                )
-            else:
-                await interaction.followup.send(
-                    f"API check failed after **{ms:.0f} ms** (`{detail}`).",
-                    ephemeral=True,
-                )
+            answer = f"mode: {rt.mode}"
+        elif command == ["status"]:
+            latency = f"{self._last_latency_ms:.0f} ms" if self._last_latency_ms is not None else "n/a"
+            answer = f"mode: {rt.mode} · context rows: {rt.timeline.turn_count} · last inference: {latency}"
+        elif command == ["ping"]:
+            ok, ms, _, _ = await self.llm.health_check()
+            answer = f"api reachable in {ms:.0f} ms" if ok else "api unavailable"
+        else:
+            answer = "usage: !mini reset, mode ambient, mode mention, status or ping"
+        await message.channel.send(answer, allowed_mentions=SAFE_MENTIONS)

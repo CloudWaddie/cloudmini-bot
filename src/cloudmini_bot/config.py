@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Mapping
 
 
@@ -66,12 +66,14 @@ def normalize_api_base_url(raw: str) -> str:
 
 @dataclass(frozen=True)
 class BotConfig:
-    discord_token: str
+    discord_token: str = field(repr=False)
     api_base_url: str
-    api_key: str
+    api_key: str = field(repr=False)
     model: str
-    modal_proxy_key: str | None = None
-    modal_proxy_secret: str | None = None
+    modal_proxy_key: str | None = field(default=None, repr=False)
+    modal_proxy_secret: str | None = field(default=None, repr=False)
+    account_id: int | None = None
+    control_user_id: int | None = None
 
     respond_mode: str = "ambient"
     allowed_channel_ids: frozenset[int] = frozenset()
@@ -92,7 +94,6 @@ class BotConfig:
     max_bubbles_per_turn: int = 5
     bubble_delay_seconds: float = 0.45
     show_typing: str = "smart"
-    sync_slash_commands: bool = True
 
     temperature: float = 0.75
     top_p: float = 0.95
@@ -135,6 +136,29 @@ class BotConfig:
             "allowed_guilds": len(self.allowed_guild_ids),
             "has_modal_proxy_auth": bool(self.modal_proxy_key and self.modal_proxy_secret),
         }
+
+    @classmethod
+    def from_account_env(cls, env: Mapping[str, str] | None = None) -> "BotConfig":
+        src = os.environ if env is None else env
+        token = _first_env(src, "DISCORD_USER_TOKEN")
+        if not token:
+            raise ValueError("DISCORD_USER_TOKEN is required for the dedicated account")
+        if _first_env(src, "DISCORD_TOKEN", "DISCORD_BOT_TOKEN"):
+            raise ValueError("Remove bot credentials from the dedicated account environment")
+        account_id = _parse_int(_first_env(src, "DISCORD_USER_ID"), 0)
+        if account_id <= 0:
+            raise ValueError("DISCORD_USER_ID must identify the dedicated account")
+        controller = _parse_int(_first_env(src, "CONTROL_USER_ID"), 0, min_value=0)
+        if controller == account_id:
+            raise ValueError("CONTROL_USER_ID must be different from DISCORD_USER_ID")
+        config = cls.from_env({
+            **src,
+            "DISCORD_TOKEN": token,
+            "ALLOW_DMS": _first_env(src, "ALLOW_DMS", default="false"),
+        })
+        if not config.allowed_channel_ids or min(config.allowed_channel_ids) <= 0:
+            raise ValueError("ALLOWED_CHANNEL_IDS must include at least one positive channel ID")
+        return replace(config, account_id=account_id, control_user_id=controller or None)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "BotConfig":
@@ -193,7 +217,6 @@ class BotConfig:
             max_bubbles_per_turn=_parse_int(_first_env(src, "MAX_BUBBLES_PER_TURN"), 5, min_value=1),
             bubble_delay_seconds=_parse_float(_first_env(src, "BUBBLE_DELAY_SECONDS"), 0.45, min_value=0.0),
             show_typing=show_typing,
-            sync_slash_commands=_parse_bool(_first_env(src, "SYNC_SLASH_COMMANDS"), True),
             temperature=_parse_float(_first_env(src, "TEMPERATURE"), 0.75, min_value=0.0),
             top_p=_parse_float(_first_env(src, "TOP_P"), 0.95, min_value=0.0),
             top_k=_parse_int(_first_env(src, "TOP_K"), 64, min_value=0),

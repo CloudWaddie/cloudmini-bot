@@ -1,6 +1,8 @@
-# cloudmini-bot
+# cloudmini — isolated account client
 
-Non-sequential, multimodal Discord bot for **cloudmini 3.x**, packaged as a zero-exposed-port Docker worker for **Coolify**. The cloudmini endpoint accepts the existing `waddie/cloudmini-3.2-FP8` alias for 3.3.
+This branch uses [discord.py-self](https://github.com/dolfies/discord.py-self) for a separate regular account. [Discord prohibits self-bots and may terminate the account](https://support.discord.com/hc/en-us/articles/115002192352). The supported bot integration stays on `main`. Do not install both clients in one Python environment: they share the `discord` import.
+
+Only allow channels where participants consent to forwarding messages and images to the model endpoint. The client checks the signed-in account ID before opening the gateway, ignores its own messages, bots and webhooks, and requires an explicit channel list. It never requests message history.
 
 ## Features
 
@@ -17,27 +19,26 @@ Non-sequential, multimodal Discord bot for **cloudmini 3.x**, packaged as a zero
 - **Focused replies:** Direct questions normally use text-only generation. Explicit read/OCR requests omit older chat from that request without erasing it. The bot checks standalone, directed two-integer sums, differences and products before posting.
 - **Short-term recall:** When trimming by row count, the bot can carry forward up to two short human reminders or corrections from the oldest group. They stay within the character budget and expire as the window advances. Nothing is written to disk.
 - **Mid-flight interruption queueing:** Messages that arrive while inference is running are queued into the immediate follow-up turn.
-- **Safe by default:** Never pings `@everyone`, `@here`, or roles; runs as non-root UID 1000; exposes **zero ports** (no `EXPOSE`, no HTTP server).
-- **Slash commands:** `/mode`, `/reset`, `/status`, and `/ping`.
+- **Delivery:** Suppresses mentions, runs as non-root UID 1000, and exposes **zero ports**.
+- **Controls:** A separate trusted account can send `!mini mode mention`, `!mini mode ambient`, `!mini reset`, `!mini status` or `!mini ping` in an allowed channel. Replies are visible in that channel, not ephemeral. Leave `CONTROL_USER_ID` blank to disable. The dedicated account cannot control itself.
 
-## Coolify Deployment
+## Separate runtime configuration
 
-1. Create a new **Public / Private Repository** resource in Coolify pointing to `CloudWaddie/cloudmini-bot` (`main`, Build Pack: **Dockerfile**).
-2. Leave **Domains** empty and **Ports Exposes** empty (this is a pure outbound Discord Gateway worker with no listening port).
-3. In the Discord Developer Portal, enable **Message Content Intent** under *Bot -> Privileged Gateway Intents*, and invite the bot with `bot` + `applications.commands` scopes (Send Messages, Read Message History, Add Reactions).
-4. Set environment variables in Coolify:
+Use a separate secret store. Do not supply `DISCORD_TOKEN` or `DISCORD_BOT_TOKEN`, paste credentials into chat, or put them in the repository. Keep the production bot on `main`.
 
 | Variable | Required | Default / Example | Notes |
 | --- | --- | --- | --- |
-| `DISCORD_TOKEN` | Yes | — | Discord bot token |
+| `DISCORD_USER_TOKEN` | Yes | — | Dedicated account credential |
+| `DISCORD_USER_ID` | Yes | — | Expected dedicated account ID |
+| `CONTROL_USER_ID` | No | *(disabled)* | Separate controller account ID |
 | `CLOUDMINI_API_URL` | Yes | `https://cloudmini.cloudwaddie.com/v1` | Aliases: `OPENAI_BASE_URL`, `API_URL` (trailing `/v1` optional) |
 | `CLOUDMINI_API_KEY` | Yes | — | Aliases: `OPENAI_API_KEY`, `API_KEY` |
 | `CLOUDMINI_MODEL` | No | `waddie/cloudmini-3.2-FP8` | Aliases: `OPENAI_MODEL`, `MODEL` |
 | `SYSTEM_PROMPT` | No | *(blank)* | Defaults to `cloudmini`, also called `mini`, made by `cloudwaddie`. A custom prompt replaces this identity. |
 | `RESPOND_MODE` | No | `ambient` | `ambient` (full group chat) or `mention` (`@mention` / replies / DMs only) |
-| `ALLOWED_CHANNEL_IDS` | No | *(all visible)* | Comma-separated channel IDs (threads inherit parent channel ID) |
+| `ALLOWED_CHANNEL_IDS` | Yes | — | Exact comma-separated channel IDs, including individual threads and DMs |
 | `ALLOWED_GUILD_IDS` | No | *(all visible)* | Comma-separated server IDs |
-| `ALLOW_DMS` | No | `true` | Allow direct messages |
+| `ALLOW_DMS` | No | `false` | Also permit explicitly listed DM channels |
 | `SHOW_TYPING` | No | `smart` | `smart` (only when sending text), `always`, or `off` |
 | `ENABLE_TOOLS` | No | `true` | Enable `react`, `edit_message`, `ignore` |
 | `ENABLE_VISION` | No | `true` | Enable image attachment/embed vision |

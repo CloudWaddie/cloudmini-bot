@@ -1,0 +1,50 @@
+# cloudmini-bot
+
+Non-sequential, multimodal Discord bot built for **CloudMini 3.2** (`waddie/cloudmini-3.2-FP8`) and packaged as a zero-exposed-port Docker worker for **Coolify**.
+
+## Features
+
+- **Native non-sequential group-chat timeline:** Coalesces rapid bursts into `[+Xs] [mK] author (replying to mJ): content` blocks with rolling context bounds (`MAX_HISTORY_TURNS`, `MAX_PROMPT_CHARS`).
+- **Native CloudMini 3.2 tools:**
+  - `react(message_id, emoji)` — reacts to any recent message (`mK`) or its own last message (`"self"`).
+  - `edit_message(message_id, new_content)` — edits one of its own previous messages (ownership-enforced).
+  - `ignore()` — stays silent when a side conversation doesn't need a reply, without flashing a ghost typing indicator in `SHOW_TYPING=smart` mode.
+  - Supports both OpenAI structured `tool_calls` (vLLM `--tool-call-parser gemma4`) and a raw Gemma 4 `<|tool_call>...<tool_call|>` fallback parser.
+- **Silence continuation & double-texting:** Sends `[+Xs] (no new messages)` after speaking or reacting (up to `MAX_SILENCE_FOLLOWUPS`, cancelled immediately when any human starts typing or sends a message).
+- **Multimodal vision:** Downloads and resizes image attachments/embeds (including first-frame animated GIFs) with Pillow and sends at most 1 active image per request to stay within vLLM's `image: 1` limit.
+- **Mid-flight interruption queueing:** Messages that arrive while inference is running are queued into the immediate follow-up turn.
+- **Safe by default:** Never pings `@everyone`, `@here`, or roles; runs as non-root UID 1000; exposes **zero ports** (no `EXPOSE`, no HTTP server).
+- **Slash commands:** `/mode`, `/reset`, `/status`, and `/ping`.
+
+## Coolify Deployment
+
+1. Create a new **Public / Private Repository** resource in Coolify pointing to `CloudWaddie/cloudmini-bot` (`main`, Build Pack: **Dockerfile**).
+2. Leave **Domains** empty and **Ports Exposes** empty (this is a pure outbound Discord Gateway worker with no listening port).
+3. In the Discord Developer Portal, enable **Message Content Intent** under *Bot -> Privileged Gateway Intents*, and invite the bot with `bot` + `applications.commands` scopes (Send Messages, Read Message History, Add Reactions).
+4. Set environment variables in Coolify:
+
+| Variable | Required | Default / Example | Notes |
+| --- | --- | --- | --- |
+| `DISCORD_TOKEN` | Yes | — | Discord bot token |
+| `CLOUDMINI_API_URL` | Yes | `https://cloudmini.cloudwaddie.com/v1` | Aliases: `OPENAI_BASE_URL`, `API_URL` (trailing `/v1` optional) |
+| `CLOUDMINI_API_KEY` | Yes | — | Aliases: `OPENAI_API_KEY`, `API_KEY` |
+| `CLOUDMINI_MODEL` | No | `waddie/cloudmini-3.2-FP8` | Aliases: `OPENAI_MODEL`, `MODEL` |
+| `RESPOND_MODE` | No | `ambient` | `ambient` (full group chat) or `mention` (`@mention` / replies / DMs only) |
+| `ALLOWED_CHANNEL_IDS` | No | *(all visible)* | Comma-separated channel IDs (threads inherit parent channel ID) |
+| `ALLOWED_GUILD_IDS` | No | *(all visible)* | Comma-separated server IDs |
+| `ALLOW_DMS` | No | `true` | Allow direct messages |
+| `SHOW_TYPING` | No | `smart` | `smart` (only when sending text), `always`, or `off` |
+| `ENABLE_TOOLS` | No | `true` | Enable `react`, `edit_message`, `ignore` |
+| `ENABLE_VISION` | No | `true` | Enable image attachment/embed vision |
+| `ENABLE_SILENCE_FOLLOWUP` | No | `true` | Enable `[+Xs] (no new messages)` follow-up loop |
+| `MODAL_PROXY_KEY` / `MODAL_PROXY_SECRET` | No | *(unset)* | Only needed if calling Modal directly instead of the Cloudflare Worker |
+
+See [`.env.example`](.env.example) for all tuning knobs (debounce, silence delay, generation params, and timeouts).
+
+## Local Development & Tests
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -v
+```

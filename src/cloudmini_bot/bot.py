@@ -1,0 +1,614 @@
+"""Discord client implementing CloudMini 3.2 non-sequential group-chat behavior."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import discord
+from discord import app_commands
+
+from .config import BotConfig
+from .llm import CloudMiniClient, LLMResult, ParsedToolCall
+from .media import PreparedImage, fetch_and_prepare_image, is_image_attachment
+from .timeline import ChannelTimeline, IncomingMessage, sanitize_outgoing_text
+
+logger = logging.getLogger(__name__)
+
+SAFE_MENTIONS = discord.AllowedMentions(
+    everyone=False,
+    roles=False,
+    users=True,
+    replied_user=False,
+)
+
+SHORTCODE_TO_UNICODE = {
+    ":skull:": "💀",
+    ":joy:": "😂",
+    ":sob:": "😭",
+    ":fire:": "🔥",
+    ":100:": "💯",
+    ":eyes:": "👀",
+    ":thumbsup:": "👍",
+    ":+1:": "👍",
+    ":thumbsdown:": "👎",
+    ":heart:": "❤️",
+    ":clown:": "🤡",
+    ":saluting_face:": "🫡",
+    ":melting_face:": "🫠",
+    ":pray:": "🙏",
+    ":thinking:": "🤔",
+}
+
+
+def normalize_reaction_emoji(raw: str) -> str | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low in SHORTCODE_TO_UNICODE:
+        return SHORTCODE_TO_UNICODE[low]
+    if (s.startswith(":") and s.endswith(":")) or " " in s or len(s) > 16:
+        return None
+    return s
+
+
+def split_discord_message(text: str, limit: int = 2000) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    return [c for c in chunks if c]
+
+
+@dataclass
+class ChannelRuntime:
+    channel_id: int
+    timeline: ChannelTimeline
+    mode: str
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending: list[IncomingMessage] = field(default_factory=list)
+    discord_messages: dict[int, discord.Message] = field(default_factory=dict)
+    debounce_task: asyncio.Task[None] | None = None
+    silence_task: asyncio.Task[None] | None = None
+    silence_count: int = 0
+    last_response_at: float = 0.0
+    last_typing_at: float = 0.0
+    needs_followup_turn: bool = False
+
+    def remember_discord_message(self, msg: discord.Message) -> None:
+        self.discord_messages[msg.id] = msg
+        if len(self.discord_messages) > 250:
+            oldest_keys = list(self.discord_messages.keys())[:-200]
+            for k in oldest_keys:
+                self.discord_messages.pop(k, None)
+
+    def cancel_silence(self) -> None:
+        if self.silence_task is not None and not self.silence_task.done():
+            self.silence_task.cancel()
+        self.silence_task = None
+
+    def cancel_debounce(self) -> None:
+        if self.debounce_task is not None and not self.debounce_task.done():
+            self.debounce_task.cancel()
+        self.debounce_task = None
+
+
+class CloudMiniBot(discord.Client):
+    def __init__(self, config: BotConfig) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.messages = True
+        intents.guilds = True
+        intents.dm_messages = True
+        intents.typing = True
+        super().__init__(intents=intents, allowed_mentions=SAFE_MENTIONS)
+
+        self.config = config
+        self.llm = CloudMiniClient(config)
+        self.tree = app_commands.CommandTree(self)
+        self._channels: dict[int, ChannelRuntime] = {}
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._last_latency_ms: float | None = None
+        self._register_slash_commands()
+
+    def _get_runtime(self, channel_id: int) -> ChannelRuntime:
+        rt = self._channels.get(channel_id)
+        if rt is None:
+            rt = ChannelRuntime(
+                channel_id=channel_id,
+                timeline=ChannelTimeline(
+                    channel_id,
+                    max_turns=self.config.max_history_turns,
+                    max_prompt_chars=self.config.max_prompt_chars,
+                ),
+                mode=self.config.respond_mode,
+            )
+            self._channels[channel_id] = rt
+        return rt
+
+    def _track_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
+    def _is_channel_allowed(self, channel: discord.abc.Messageable, guild: discord.Guild | None) -> bool:
+        if guild is None:
+            return self.config.allow_dms
+        if self.config.allowed_guild_ids and guild.id not in self.config.allowed_guild_ids:
+            return False
+        if self.config.allowed_channel_ids:
+            cid = getattr(channel, "id", None)
+            parent_id = getattr(channel, "parent_id", None)
+            if cid not in self.config.allowed_channel_ids and parent_id not in self.config.allowed_channel_ids:
+                return False
+        return True
+
+    def _extract_image_urls(self, message: discord.Message) -> list[tuple[str, str]]:
+        if not self.config.enable_vision:
+            return []
+        found: list[tuple[str, str]] = []
+        for att in message.attachments:
+            if is_image_attachment(att.content_type, att.filename):
+                found.append((att.url, att.filename or "image"))
+        for emb in message.embeds:
+            if emb.image and emb.image.url:
+                found.append((emb.image.url, "embed_image"))
+            elif emb.thumbnail and emb.thumbnail.url and emb.type == "image":
+                found.append((emb.thumbnail.url, "embed_thumbnail"))
+        return found
+
+    def _resolve_mentions(self, message: discord.Message) -> str:
+        text = message.content or ""
+        if self.user is not None:
+            bot_name = self.user.display_name or self.user.name
+            text = text.replace(f"<@{self.user.id}>", f"@{bot_name}")
+            text = text.replace(f"<@!{self.user.id}>", f"@{bot_name}")
+        for user in message.mentions:
+            if self.user is not None and user.id == self.user.id:
+                continue
+            uname = user.display_name or user.name
+            text = text.replace(f"<@{user.id}>", f"@{uname}")
+            text = text.replace(f"<@!{user.id}>", f"@{uname}")
+        for ch in message.channel_mentions:
+            text = text.replace(f"<#{ch.id}>", f"#{ch.name}")
+        for role in message.role_mentions:
+            text = text.replace(f"<@&{role.id}>", f"@{role.name}")
+        return text
+
+    async def setup_hook(self) -> None:
+        if self.config.sync_slash_commands:
+            try:
+                synced = await self.tree.sync()
+                logger.info("Synced %d slash command(s)", len(synced))
+            except Exception as exc:
+                logger.warning("Slash command sync failed: %s", exc)
+
+    async def on_ready(self) -> None:
+        assert self.user is not None
+        logger.info(
+            "CloudMini bot online as %s (%d) | config=%s",
+            self.user,
+            self.user.id,
+            self.config.redacted_summary(),
+        )
+
+    async def close(self) -> None:
+        for rt in self._channels.values():
+            rt.cancel_debounce()
+            rt.cancel_silence()
+        for task in list(self._background_tasks):
+            if not task.done():
+                task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        await self.llm.close()
+        await super().close()
+
+    async def on_typing(
+        self,
+        channel: discord.abc.Messageable,
+        user: discord.User | discord.Member,
+        when: Any,
+    ) -> None:
+        if user.bot:
+            return
+        cid = getattr(channel, "id", None)
+        if cid is None:
+            return
+        rt = self._channels.get(cid)
+        if rt is None:
+            return
+        rt.last_typing_at = time.monotonic()
+        rt.cancel_silence()
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot:
+            return
+        if self.user is not None and message.author.id == self.user.id:
+            return
+        if not self._is_channel_allowed(message.channel, message.guild):
+            return
+
+        rt = self._get_runtime(message.channel.id)
+        rt.remember_discord_message(message)
+        rt.cancel_silence()
+        rt.silence_count = 0
+
+        is_dm = message.guild is None
+        mentioned_bot = self.user is not None and self.user in message.mentions
+        reply_to_id: int | None = None
+        replied_to_bot = False
+        if message.reference and message.reference.message_id:
+            reply_to_id = message.reference.message_id
+            ref_entry = rt.timeline._by_discord_id.get(reply_to_id)
+            if ref_entry is not None and ref_entry.is_self:
+                replied_to_bot = True
+            elif (
+                isinstance(message.reference.resolved, discord.Message)
+                and self.user is not None
+                and message.reference.resolved.author.id == self.user.id
+            ):
+                replied_to_bot = True
+
+        incoming = IncomingMessage(
+            discord_id=message.id,
+            author=message.author.display_name or message.author.name,
+            content=self._resolve_mentions(message),
+            timestamp=message.created_at.timestamp() if message.created_at else time.time(),
+            reply_to_discord_id=reply_to_id,
+            mentioned_bot=mentioned_bot,
+            replied_to_bot=replied_to_bot,
+            image_urls=self._extract_image_urls(message),
+        )
+
+        # In mention mode inside guild channels, record room context without replying yet.
+        if not is_dm and rt.mode == "mention" and not (mentioned_bot or replied_to_bot):
+            async with rt.lock:
+                rt.timeline.append_user_burst([incoming])
+            return
+
+        rt.pending.append(incoming)
+        urgent = is_dm or mentioned_bot or replied_to_bot
+        delay = self.config.mention_debounce_seconds if urgent else self.config.debounce_seconds
+
+        if rt.lock.locked():
+            rt.needs_followup_turn = True
+            return
+
+        self._schedule_debounce(message.channel, rt, delay)
+
+    def _schedule_debounce(
+        self,
+        channel: discord.abc.Messageable,
+        rt: ChannelRuntime,
+        delay: float,
+    ) -> None:
+        rt.cancel_debounce()
+
+        async def _runner() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    if (
+                        self.config.typing_extend_seconds > 0
+                        and rt.mode == "ambient"
+                        and (time.monotonic() - rt.last_typing_at) < 1.2
+                        and not any(m.mentioned_bot or m.replied_to_bot for m in rt.pending)
+                    ):
+                        await asyncio.sleep(self.config.typing_extend_seconds)
+                await self._process_pending(channel, rt)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Unhandled error processing channel %d", rt.channel_id)
+
+        rt.debounce_task = self._track_task(asyncio.create_task(_runner()))
+
+    async def _prepare_latest_image(self, burst: list[IncomingMessage]) -> tuple[PreparedImage | None, str | None]:
+        if not self.config.enable_vision:
+            return None, None
+        for msg in reversed(burst):
+            if msg.image_urls:
+                url, name = msg.image_urls[-1]
+                prepared = await fetch_and_prepare_image(
+                    self.llm.http_client,
+                    url,
+                    max_edge=self.config.max_image_edge,
+                    max_bytes=self.config.max_image_bytes,
+                    source_name=name,
+                )
+                if prepared is not None:
+                    return prepared, name
+        return None, None
+
+    async def _process_pending(self, channel: discord.abc.Messageable, rt: ChannelRuntime) -> None:
+        async with rt.lock:
+            if not rt.pending:
+                return
+
+            since_last = time.monotonic() - rt.last_response_at
+            if self.config.channel_cooldown_seconds > 0 and since_last < self.config.channel_cooldown_seconds:
+                await asyncio.sleep(self.config.channel_cooldown_seconds - since_last)
+
+            burst = rt.pending[:]
+            rt.pending.clear()
+            rt.needs_followup_turn = False
+
+            active_image, image_note = await self._prepare_latest_image(burst)
+            rt.timeline.append_user_burst(burst, image_note=image_note)
+            api_messages = rt.timeline.build_api_messages(
+                system_prompt=self.config.system_prompt,
+                active_image=active_image,
+            )
+
+            result = await self._call_llm_with_typing(channel, api_messages)
+            if result is None:
+                return
+
+            rt.last_response_at = time.monotonic()
+            spoke_or_acted = await self._apply_llm_result(channel, rt, result, trigger_burst=burst)
+
+            if rt.pending or rt.needs_followup_turn:
+                self._schedule_debounce(channel, rt, self.config.mention_debounce_seconds)
+            elif (
+                spoke_or_acted
+                and self.config.enable_silence_followup
+                and rt.mode == "ambient"
+                and rt.silence_count < self.config.max_silence_followups
+            ):
+                self._schedule_silence_followup(channel, rt)
+
+    def _schedule_silence_followup(
+        self,
+        channel: discord.abc.Messageable,
+        rt: ChannelRuntime,
+    ) -> None:
+        rt.cancel_silence()
+        wait_s = self.config.silence_followup_seconds
+
+        async def _runner() -> None:
+            try:
+                await asyncio.sleep(wait_s)
+                async with rt.lock:
+                    if rt.pending:
+                        return
+                    if rt.silence_count >= self.config.max_silence_followups:
+                        return
+                    rt.silence_count += 1
+                    rt.timeline.append_silence_tick(wait_s)
+                    api_messages = rt.timeline.build_api_messages(system_prompt=self.config.system_prompt)
+                    result = await self._call_llm_with_typing(channel, api_messages, allow_eager_typing=False)
+                    if result is None:
+                        return
+                    rt.last_response_at = time.monotonic()
+                    acted = await self._apply_llm_result(channel, rt, result, trigger_burst=None)
+                    if rt.pending:
+                        self._schedule_debounce(channel, rt, self.config.mention_debounce_seconds)
+                    elif acted and rt.silence_count < self.config.max_silence_followups:
+                        self._schedule_silence_followup(channel, rt)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Unhandled error in silence follow-up for channel %d", rt.channel_id)
+
+        rt.silence_task = self._track_task(asyncio.create_task(_runner()))
+
+    async def _call_llm_with_typing(
+        self,
+        channel: discord.abc.Messageable,
+        api_messages: list[dict[str, Any]],
+        *,
+        allow_eager_typing: bool = True,
+    ) -> LLMResult | None:
+        try:
+            if self.config.show_typing == "always" and allow_eager_typing:
+                async with channel.typing():
+                    result = await self.llm.complete(api_messages, include_tools=self.config.enable_tools)
+            else:
+                result = await self.llm.complete(api_messages, include_tools=self.config.enable_tools)
+            self._last_latency_ms = result.latency_ms
+            return result
+        except Exception as exc:
+            logger.error("CloudMini API request failed: %s", exc)
+            return None
+
+    async def _apply_llm_result(
+        self,
+        channel: discord.abc.Messageable,
+        rt: ChannelRuntime,
+        result: LLMResult,
+        *,
+        trigger_burst: list[IncomingMessage] | None,
+    ) -> bool:
+        """Execute a tool call or send text. Returns True if bot spoke/acted (eligible for silence loop)."""
+        if result.tool_call is not None:
+            return await self._execute_tool_call(rt, result.tool_call)
+
+        cleaned = sanitize_outgoing_text(
+            result.text,
+            strip_shortcodes=self.config.enable_custom_emoji_sanitize,
+        )
+        if not cleaned:
+            return False
+
+        if self.config.show_typing == "smart":
+            pace = min(max(len(cleaned) * 0.012, 0.25), 1.4)
+            try:
+                async with channel.typing():
+                    await asyncio.sleep(pace)
+            except Exception:
+                pass
+
+        reply_target: discord.Message | None = None
+        if trigger_burst:
+            direct = [m for m in trigger_burst if m.mentioned_bot or m.replied_to_bot]
+            if direct and len(trigger_burst) > 1:
+                reply_target = rt.discord_messages.get(direct[-1].discord_id)
+
+        chunks = split_discord_message(cleaned)
+        sent_msg: discord.Message | None = None
+        for idx, chunk in enumerate(chunks):
+            kwargs: dict[str, Any] = {"allowed_mentions": SAFE_MENTIONS}
+            if idx == 0 and reply_target is not None:
+                kwargs["reference"] = reply_target
+                kwargs["mention_author"] = False
+            sent_msg = await channel.send(chunk, **kwargs)
+            rt.remember_discord_message(sent_msg)
+
+        bot_name = self.user.display_name if self.user else "assistant"
+        rt.timeline.record_assistant_text(
+            cleaned,
+            discord_id=sent_msg.id if sent_msg else None,
+            author=bot_name,
+        )
+        return True
+
+    async def _execute_tool_call(self, rt: ChannelRuntime, tc: ParsedToolCall) -> bool:
+        if tc.name == "ignore":
+            rt.timeline.record_assistant_tool_call("ignore", {}, tool_result="ok")
+            return False
+
+        if tc.name == "react":
+            target_id = str(tc.arguments.get("message_id", ""))
+            emoji = normalize_reaction_emoji(str(tc.arguments.get("emoji", "")))
+            tracked = rt.timeline.resolve_message(target_id)
+            if emoji is None or tracked is None:
+                logger.debug("Skipping invalid react target=%r emoji=%r", target_id, tc.arguments.get("emoji"))
+                rt.timeline.record_assistant_tool_call("react", tc.arguments, tool_result="ignored")
+                return False
+            dmsg = rt.discord_messages.get(tracked.discord_id)
+            if dmsg is None:
+                rt.timeline.record_assistant_tool_call("react", tc.arguments, tool_result="not_found")
+                return False
+            try:
+                await dmsg.add_reaction(emoji)
+                rt.timeline.record_assistant_tool_call(
+                    "react",
+                    {"message_id": target_id, "emoji": emoji},
+                    tool_result="ok",
+                )
+                return True
+            except discord.HTTPException as exc:
+                logger.warning("Failed to add reaction %r on %s: %s", emoji, target_id, exc)
+                rt.timeline.record_assistant_tool_call("react", tc.arguments, tool_result="error")
+                return False
+
+        if tc.name == "edit_message":
+            target_id = str(tc.arguments.get("message_id", ""))
+            new_text = sanitize_outgoing_text(
+                str(tc.arguments.get("new_content", "")),
+                strip_shortcodes=self.config.enable_custom_emoji_sanitize,
+            )
+            tracked = rt.timeline.resolve_message(target_id)
+            if not new_text or tracked is None or not tracked.is_self:
+                logger.debug("Refusing edit_message target=%r (ownership/empty check)", target_id)
+                rt.timeline.record_assistant_tool_call("edit_message", tc.arguments, tool_result="ignored")
+                return False
+            dmsg = rt.discord_messages.get(tracked.discord_id)
+            if dmsg is None:
+                rt.timeline.record_assistant_tool_call("edit_message", tc.arguments, tool_result="not_found")
+                return False
+            try:
+                await dmsg.edit(content=new_text[:2000], allowed_mentions=SAFE_MENTIONS)
+                rt.timeline.update_tracked_content(tracked.short_id, new_text[:2000])
+                rt.timeline.record_assistant_tool_call(
+                    "edit_message",
+                    {"message_id": target_id, "new_content": new_text[:2000]},
+                    tool_result="ok",
+                )
+                return True
+            except discord.HTTPException as exc:
+                logger.warning("Failed to edit message %s: %s", target_id, exc)
+                rt.timeline.record_assistant_tool_call("edit_message", tc.arguments, tool_result="error")
+                return False
+
+        return False
+
+    def _register_slash_commands(self) -> None:
+        @self.tree.command(name="reset", description="Clear CloudMini's rolling memory for this channel")
+        async def cmd_reset(interaction: discord.Interaction) -> None:
+            if interaction.channel is None:
+                await interaction.response.send_message("No active channel.", ephemeral=True)
+                return
+            rt = self._get_runtime(interaction.channel.id)
+            async with rt.lock:
+                rt.cancel_debounce()
+                rt.cancel_silence()
+                rt.pending.clear()
+                rt.timeline.reset()
+                rt.silence_count = 0
+            await interaction.response.send_message("Cleared channel context.", ephemeral=True)
+
+        @self.tree.command(name="mode", description="Switch CloudMini between ambient group-chat and mention-only")
+        @app_commands.describe(mode="ambient = full group chat with react/ignore; mention = @mentions/replies only")
+        @app_commands.choices(
+            mode=[
+                app_commands.Choice(name="ambient (group chat)", value="ambient"),
+                app_commands.Choice(name="mention (@mentions & replies only)", value="mention"),
+            ]
+        )
+        async def cmd_mode(interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
+            if interaction.channel is None:
+                await interaction.response.send_message("No active channel.", ephemeral=True)
+                return
+            if interaction.guild is not None and isinstance(interaction.user, discord.Member):
+                perms = interaction.user.guild_permissions
+                if not (perms.manage_channels or perms.manage_guild or perms.administrator):
+                    await interaction.response.send_message(
+                        "You need Manage Channels permission to change bot mode here.",
+                        ephemeral=True,
+                    )
+                    return
+            rt = self._get_runtime(interaction.channel.id)
+            rt.mode = mode.value
+            if rt.mode == "mention":
+                rt.cancel_silence()
+            await interaction.response.send_message(f"Channel mode set to **{rt.mode}**.", ephemeral=True)
+
+        @self.tree.command(name="status", description="Show CloudMini model, mode, and channel stats")
+        async def cmd_status(interaction: discord.Interaction) -> None:
+            cid = interaction.channel.id if interaction.channel else 0
+            rt = self._get_runtime(cid)
+            lat = f"{self._last_latency_ms:.0f} ms" if self._last_latency_ms is not None else "n/a"
+            tools_s = "on" if self.config.enable_tools else "off"
+            vis_s = "on" if self.config.enable_vision else "off"
+            sil_s = "on" if self.config.enable_silence_followup else "off"
+            lines = [
+                f"**Model:** `{self.config.model}`",
+                f"**Mode:** `{rt.mode}`",
+                f"**Tools:** `{tools_s}` | **Vision:** `{vis_s}` | **Silence loop:** `{sil_s}`",
+                f"**Channel turns in memory:** `{rt.timeline.turn_count}`",
+                f"**Last API latency:** `{lat}`",
+            ]
+            await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+        @self.tree.command(name="ping", description="Check CloudMini API connectivity and latency")
+        async def cmd_ping(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            ok, ms, models, detail = await self.llm.health_check()
+            if ok:
+                model_note = ", ".join(models[:4]) if models else self.config.model
+                await interaction.followup.send(
+                    f"API reachable in **{ms:.0f} ms** (`{model_note}`).",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    f"API check failed after **{ms:.0f} ms** (`{detail}`).",
+                    ephemeral=True,
+                )

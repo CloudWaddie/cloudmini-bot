@@ -549,7 +549,7 @@ class CloudMiniBot(discord.Client):
     ) -> bool:
         """Execute a tool call or send text. Returns True if bot spoke/acted (eligible for silence loop)."""
         if result.tool_call is not None:
-            return await self._execute_tool_call(rt, result.tool_call)
+            return await self._execute_tool_call(rt, result.tool_call, trigger_burst=trigger_burst)
 
         cleaned = sanitize_outgoing_text(
             result.text,
@@ -611,7 +611,13 @@ class CloudMiniBot(discord.Client):
         is_bare_greeting = cleaned.lower().strip("!.? ") in short_greetings
         return not is_bare_greeting
 
-    async def _execute_tool_call(self, rt: ChannelRuntime, tc: ParsedToolCall) -> bool:
+    async def _execute_tool_call(
+        self,
+        rt: ChannelRuntime,
+        tc: ParsedToolCall,
+        *,
+        trigger_burst: list[IncomingMessage] | None = None,
+    ) -> bool:
         if tc.name == "ignore":
             logger.info("Channel %d tool: ignore()", rt.channel_id)
             rt.timeline.record_assistant_tool_call("ignore", {}, tool_result="ok")
@@ -621,6 +627,15 @@ class CloudMiniBot(discord.Client):
             target_id = str(tc.arguments.get("message_id", ""))
             emoji = normalize_reaction_emoji(str(tc.arguments.get("emoji", "")))
             tracked = rt.timeline.resolve_message(target_id)
+            if target_id.strip().lower() == "self" and trigger_burst:
+                burst_low = " ".join(m.content.lower() for m in trigger_burst)
+                explicit_self = any(
+                    kw in burst_low
+                    for kw in ("self", "yourself", "your own", "own message", "your last", "your msg")
+                )
+                if not explicit_self and rt.timeline.last_human_message is not None:
+                    tracked = rt.timeline.last_human_message
+                    target_id = tracked.short_id
             if emoji is None or tracked is None:
                 logger.debug("Skipping invalid react target=%r emoji=%r", target_id, tc.arguments.get("emoji"))
                 rt.timeline.record_assistant_tool_call("react", tc.arguments, tool_result="ignored")

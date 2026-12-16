@@ -185,3 +185,33 @@ async def test_noop_edit_message_skips_discord_edit():
         dmsg.edit.assert_not_awaited()
     finally:
         await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_react_self_on_human_banter_targets_human_while_silence_targets_self():
+    bot = CloudMiniBot(_make_cfg(BUBBLE_DELAY_SECONDS="0"))
+    try:
+        ch = FakeChannel()
+        rt = bot._get_runtime(ch.id)
+        hmsg = FakeDiscordMessage(100, "just accidentally pushed to main", 1, "edward", ch)
+        hmsg.add_reaction = AsyncMock()
+        rt.remember_discord_message(hmsg)
+        burst = [IncomingMessage(100, "edward", "just accidentally pushed to main", 100)]
+        rt.timeline.append_user_burst(burst)
+        # Turn-1 banter where model emits react("self", "💀") should react to the human's m1 instead of silently dropping!
+        tc = ParsedToolCall("react", {"message_id": "self", "emoji": "💀"})
+        acted = await bot._apply_llm_result(ch, rt, LLMResult("", tc, 1), trigger_burst=burst)
+        assert acted is True
+        hmsg.add_reaction.assert_awaited_once_with("💀")
+
+        # Silence tick (trigger_burst=None) after bot speaks MUST still react to bot's own last message!
+        bmsg = FakeDiscordMessage(101, "blame the intern", 999, "cloudmini", ch)
+        bmsg.add_reaction = AsyncMock()
+        rt.remember_discord_message(bmsg)
+        rt.timeline.record_assistant_text("blame the intern", discord_id=101, timestamp=101)
+        rt.timeline.append_silence_tick(2, now=103)
+        acted2 = await bot._apply_llm_result(ch, rt, LLMResult("", tc, 1), trigger_burst=None)
+        assert acted2 is True
+        bmsg.add_reaction.assert_awaited_once_with("💀")
+    finally:
+        await bot.close()

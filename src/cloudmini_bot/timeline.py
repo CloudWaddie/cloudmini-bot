@@ -33,6 +33,7 @@ class TrackedMessage:
     timestamp: float
     is_self: bool = False
     reply_to_short_id: str | None = None
+    image_only: bool = False
 
 
 @dataclass
@@ -105,6 +106,7 @@ class ChannelTimeline:
         self._tool_call_seq: int = 0
         self._last_event_ts: float | None = None
         self._messages: list[dict[str, Any]] = []
+        self._before_silence: list[dict[str, Any]] | None = None
         self._by_short_id: dict[str, TrackedMessage] = {}
         self._by_discord_id: dict[int, TrackedMessage] = {}
         self._last_bot_short_id: str | None = None
@@ -131,6 +133,7 @@ class ChannelTimeline:
         self._tool_call_seq = 0
         self._last_event_ts = None
         self._messages.clear()
+        self._before_silence = None
         self._by_short_id.clear()
         self._by_discord_id.clear()
         self._last_bot_short_id = None
@@ -140,25 +143,29 @@ class ChannelTimeline:
         self._seq += 1
         return f"m{self._seq}"
 
-    def _delta_tag(self, ts: float) -> str:
-        if self._last_event_ts is None:
-            delta = 0
-        else:
-            delta = max(0, int(round(ts - self._last_event_ts)))
-        delta = min(delta, 999)
-        self._last_event_ts = ts
-        return f"[+{delta}s]"
+    def _advance_clock(self, ts: float) -> None:
+        self._last_event_ts = ts if self._last_event_ts is None else max(ts, self._last_event_ts)
+
+    @staticmethod
+    def _line(entry: TrackedMessage, previous: float | None, reply_to: str | None, active: bool = False) -> str:
+        delta = 0 if previous is None else min(999, max(0, round(entry.timestamp - previous)))
+        reply = f" (replying to {reply_to})" if reply_to else ""
+        body = "look at this" if active and entry.image_only else entry.content
+        return f"[+{delta}s] [{entry.short_id}] {entry.author}{reply}: {body}"
 
     def append_user_burst(
         self,
         incoming: list[IncomingMessage],
         *,
         image_note: str | None = None,
+        image_source_id: int | None = None,
     ) -> str:
         """Append one or more human messages as a CloudMini timeline block."""
+        if not incoming:
+            return ""
+        self.discard_silence_tick()
         if (
-            incoming
-            and self.idle_reset_seconds > 0
+            self.idle_reset_seconds > 0
             and self._last_event_ts is not None
             and (incoming[0].timestamp - self._last_event_ts) >= self.idle_reset_seconds
         ):
@@ -166,7 +173,10 @@ class ChannelTimeline:
 
         self._compact_stale_tool_noise()
         lines: list[str] = []
-        for idx, msg in enumerate(incoming):
+        entries = []
+        if image_source_id is None and image_note:
+            image_source_id = incoming[-1].discord_id
+        for msg in incoming:
             short_id = self._next_short_id()
             reply_short: str | None = None
             if msg.reply_to_discord_id is not None:
@@ -177,18 +187,9 @@ class ChannelTimeline:
             author = sanitize_author_name(msg.author)
             body = format_discord_text(msg.content)
             has_img = bool(msg.image_attachments or msg.image_urls)
+            image_only = not body and has_img
             if not body:
-                if image_note and idx == len(incoming) - 1:
-                    body = "look at this"
-                elif has_img:
-                    body = "[shared an image]"
-                else:
-                    body = "[attachment]"
-
-            delta = self._delta_tag(msg.timestamp)
-            reply_part = f" (replying to {reply_short})" if reply_short else ""
-            line = f"{delta} [{short_id}] {author}{reply_part}: {body}"
-            lines.append(line)
+                body = "[shared an image]" if has_img else "[attachment]"
 
             tracked = TrackedMessage(
                 short_id=short_id,
@@ -198,31 +199,52 @@ class ChannelTimeline:
                 timestamp=msg.timestamp,
                 is_self=False,
                 reply_to_short_id=reply_short,
+                image_only=image_only,
             )
+            entries.append(tracked)
+            lines.append(self._line(tracked, self._last_event_ts, reply_short))
+            self._advance_clock(msg.timestamp)
             self._by_short_id[short_id] = tracked
             self._by_discord_id[msg.discord_id] = tracked
             self._last_human_short_id = short_id
 
         block = "\n".join(lines)
         if self._messages and self._messages[-1]["role"] == "user":
-            self._messages[-1]["content"] = f"{self._messages[-1]['content']}\n{block}"
-        else:
-            self._messages.append({"role": "user", "content": block})
-
+            prior = self._messages.pop()
+            entries = prior["_entries"] + entries
+            lines = prior["content"].split("\n") + lines
+        used = len(lines[-1])
+        start = len(lines) - 1
+        while start and used + 1 + len(lines[start - 1]) <= self.max_prompt_chars:
+            start -= 1
+            used += 1 + len(lines[start])
+        self._messages.append({
+            "role": "user",
+            "content": "\n".join(lines[start:])[:self.max_prompt_chars],
+            "_entries": entries[start:],
+            "_image_id": image_source_id,
+        })
         self.trim()
         return block
 
     def append_silence_tick(self, elapsed_seconds: float, *, now: float | None = None) -> str:
         """Append a `[+Xs] (no new messages)` silence continuation turn."""
+        self.discard_silence_tick()
         sec = max(1, int(round(elapsed_seconds)))
-        self._last_event_ts = time.time() if now is None else now
         block = f"[+{sec}s] (no new messages)"
-        if self._messages and self._messages[-1]["role"] == "user":
-            self._messages[-1]["content"] = f"{self._messages[-1]['content']}\n{block}"
-        else:
-            self._messages.append({"role": "user", "content": block})
+        self._before_silence = self._messages
+        tick = {"role": "user", "content": block, "_silence": True, "_time": time.time() if now is None else now}
+        self._messages = [*self._messages, tick]
         self.trim()
+        if len(self._messages) > self.max_turns or self._estimate_chars() > self.max_prompt_chars:
+            self.discard_silence_tick()
+            return ""
         return block
+
+    def discard_silence_tick(self) -> None:
+        if self._before_silence is not None:
+            self._messages = self._before_silence
+            self._before_silence = None
 
     def record_assistant_text(
         self,
@@ -234,8 +256,8 @@ class ChannelTimeline:
         timestamp: float | None = None,
     ) -> TrackedMessage | None:
         ts = time.time() if timestamp is None else timestamp
-        self._last_event_ts = ts
-        self._messages.append({"role": "assistant", "content": content})
+        self._before_silence = None
+        self._advance_clock(ts)
 
         tracked: TrackedMessage | None = None
         items: list[tuple[int, str]] = []
@@ -244,6 +266,7 @@ class ChannelTimeline:
         elif discord_id is not None:
             items = [(discord_id, content)]
 
+        bubbles = []
         for did, bubble_text in items:
             short_id = self._next_short_id()
             tracked = TrackedMessage(
@@ -257,7 +280,9 @@ class ChannelTimeline:
             self._by_short_id[short_id] = tracked
             self._by_discord_id[did] = tracked
             self._last_bot_short_id = short_id
+            bubbles.append(tracked)
 
+        self._messages.append({"role": "assistant", "content": content, "_entries": bubbles or [content], "_time": ts})
         self.trim()
         return tracked
 
@@ -269,19 +294,12 @@ class ChannelTimeline:
         tool_result: str = "ok",
         timestamp: float | None = None,
     ) -> None:
-        ts = time.time() if timestamp is None else timestamp
-        self._last_event_ts = ts
-        # Roll back dead no-op `[+Xs] (no new messages)` -> `ignore()` silence ticks so they never bloat context.
-        if (
-            name == "ignore"
-            and self._messages
-            and self._messages[-1]["role"] == "user"
-            and isinstance(self._messages[-1].get("content"), str)
-            and self._messages[-1]["content"].strip().endswith("(no new messages)")
-            and "\n" not in self._messages[-1]["content"].strip()
-        ):
-            self._messages.pop()
+        if name == "ignore" and self._before_silence is not None:
+            self.discard_silence_tick()
             return
+        self._before_silence = None
+        ts = time.time() if timestamp is None else timestamp
+        self._advance_clock(ts)
         self._tool_call_seq += 1
         call_id = f"call_{self._tool_call_seq}"
         self._messages.append(
@@ -306,6 +324,7 @@ class ChannelTimeline:
                 "tool_call_id": call_id,
                 "name": name,
                 "content": tool_result,
+                "_time": ts,
             }
         )
         self.trim()
@@ -314,19 +333,21 @@ class ChannelTimeline:
         entry = self._by_short_id.get(short_id)
         if entry is not None:
             entry.content = new_content
+            for message in self._messages:
+                bubbles = message.get("_entries", [])
+                if entry.is_self and any(b is entry for b in bubbles):
+                    message["content"] = "\n".join(b if isinstance(b, str) else b.content for b in bubbles)
+                    break
 
     def resolve_message(self, target_id: str) -> TrackedMessage | None:
         key = (target_id or "").strip().lower()
         if not key:
             return None
-        if key == "self":
-            return self.last_bot_message
-        if key in self._by_short_id:
-            return self._by_short_id[key]
         if key.isdigit():
-            maybe = f"m{key}"
-            if maybe in self._by_short_id:
-                return self._by_short_id[maybe]
+            key = f"m{key}"
+        target = self.last_bot_message if key == "self" else self._by_short_id.get(key)
+        if target and any(target is e for m in self._messages for e in m.get("_entries", [])):
+            return target
         return None
 
     def build_api_messages(
@@ -340,9 +361,27 @@ class ChannelTimeline:
         if system_prompt:
             out.append({"role": "system", "content": system_prompt})
 
-        for idx, msg in enumerate(self._messages):
+        visible: set[str] = set()
+        previous: float | None = None
+        for idx, stored in enumerate(self._messages):
+            msg = {k: v for k, v in stored.items() if not k.startswith("_")}
             is_last = idx == len(self._messages) - 1
-            if is_last and active_image is not None and msg["role"] == "user":
+            image_id = stored.get("_image_id") if is_last and active_image is not None else None
+            lines = []
+            for entry in stored.get("_entries", []):
+                if not isinstance(entry, TrackedMessage):
+                    continue
+                if not entry.is_self:
+                    ref = entry.reply_to_short_id
+                    lines.append(self._line(entry, previous, ref if ref in visible else None, entry.discord_id == image_id))
+                    previous = entry.timestamp if previous is None else max(previous, entry.timestamp)
+                visible.add(entry.short_id)
+            if lines:
+                msg["content"] = "\n".join(lines)[:self.max_prompt_chars]
+            if "_time" in stored:
+                previous = stored["_time"] if previous is None else max(previous, stored["_time"])
+            retained = image_id is None or any(e.discord_id == image_id for e in stored["_entries"])
+            if is_last and active_image is not None and msg["role"] == "user" and retained:
                 out.append(
                     {
                         "role": "user",
@@ -353,7 +392,7 @@ class ChannelTimeline:
                     }
                 )
             else:
-                out.append(dict(msg))
+                out.append(msg)
         return out
 
     def _estimate_chars(self) -> int:
@@ -368,11 +407,13 @@ class ChannelTimeline:
 
     def _drop_oldest_group(self) -> bool:
         """Drop the oldest logical turn group without breaking tool_call/tool pairs."""
-        if len(self._messages) <= 1:
+        next_user = next(
+            (i for i, m in enumerate(self._messages) if i and m["role"] == "user" and not m.get("_silence")),
+            None,
+        )
+        if next_user is None:
             return False
-        self._messages.pop(0)
-        while len(self._messages) > 1 and self._messages[0]["role"] != "user":
-            self._messages.pop(0)
+        del self._messages[:next_user]
         return True
 
     def _compact_stale_tool_noise(self, keep_recent: int = 4) -> None:
@@ -387,10 +428,7 @@ class ChannelTimeline:
             if i < cutoff:
                 # Pattern 1: old pure `(no new messages)` user turn followed by assistant(tool_calls) + tool
                 if (
-                    m["role"] == "user"
-                    and isinstance(m.get("content"), str)
-                    and "(no new messages)" in m["content"]
-                    and "\n" not in m["content"].strip()
+                    m.get("_silence")
                     and i + 2 < len(self._messages)
                     and self._messages[i + 1]["role"] == "assistant"
                     and "tool_calls" in self._messages[i + 1]
@@ -404,6 +442,7 @@ class ChannelTimeline:
                     and "tool_calls" in m
                     and i + 1 < len(self._messages)
                     and self._messages[i + 1]["role"] == "tool"
+                    and (i + 2 == len(self._messages) or not self._messages[i + 2].get("_silence"))
                 ):
                     i += 2
                     continue
@@ -411,6 +450,9 @@ class ChannelTimeline:
             if out and out[-1]["role"] == m["role"] and m["role"] in ("user", "assistant"):
                 if isinstance(out[-1].get("content"), str) and isinstance(m.get("content"), str):
                     out[-1] = {**out[-1], "content": f"{out[-1]['content']}\n{m['content']}"}
+                    out[-1]["_entries"] = out[-1].get("_entries", []) + m.get("_entries", [])
+                    if "_time" in m:
+                        out[-1]["_time"] = m["_time"]
                     i += 1
                     continue
             out.append(m)

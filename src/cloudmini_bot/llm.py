@@ -148,7 +148,9 @@ def _validate_tool_call(name: str, args: Any) -> ParsedToolCall | None:
         return ParsedToolCall(name="react", arguments={"message_id": mid, "emoji": emoji})
     if name == "edit_message":
         mid = str(args.get("message_id", "")).strip()
-        new_content = str(args.get("new_content", "")).strip()
+        if not isinstance(args.get("new_content"), str):
+            return None
+        new_content = args["new_content"].strip()
         if not mid or not new_content:
             return None
         return ParsedToolCall(

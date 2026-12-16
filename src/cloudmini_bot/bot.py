@@ -264,6 +264,7 @@ class CloudMiniBot(discord.Client):
 
     async def close(self) -> None:
         for rt in self._channels.values():
+            rt.pending.clear()
             rt.cancel_debounce()
             rt.cancel_silence()
         for task in list(self._background_tasks):
@@ -336,6 +337,9 @@ class CloudMiniBot(discord.Client):
 
         # In mention mode inside guild channels, record room context without replying yet.
         if not is_dm and rt.mode == "mention" and not (mentioned_bot or replied_to_bot):
+            if rt.pending:
+                rt.pending.append(incoming)
+                return
             async with rt.lock:
                 rt.timeline.append_user_burst([incoming])
             return
@@ -349,6 +353,11 @@ class CloudMiniBot(discord.Client):
             return
 
         self._schedule_debounce(message.channel, rt, delay)
+
+    def _resume_pending(self, channel: discord.abc.Messageable, rt: ChannelRuntime) -> None:
+        if rt.pending and rt.needs_followup_turn:
+            rt.needs_followup_turn = False
+            self._schedule_debounce(channel, rt, self.config.mention_debounce_seconds)
 
     def _schedule_debounce(
         self,
@@ -369,7 +378,10 @@ class CloudMiniBot(discord.Client):
                         and not any(m.mentioned_bot or m.replied_to_bot for m in rt.pending)
                     ):
                         await asyncio.sleep(self.config.typing_extend_seconds)
-                await self._process_pending(channel, rt)
+                try:
+                    await self._process_pending(channel, rt)
+                finally:
+                    self._resume_pending(channel, rt)
             except asyncio.CancelledError:
                 return
             except Exception:
@@ -377,7 +389,7 @@ class CloudMiniBot(discord.Client):
 
         rt.debounce_task = self._track_task(asyncio.create_task(_runner()))
 
-    async def _prepare_latest_image(self, burst: list[IncomingMessage]) -> tuple[PreparedImage | None, str | None]:
+    async def _prepare_latest_image(self, burst: list[IncomingMessage]) -> tuple[PreparedImage | None, int | None]:
         if not self.config.enable_vision:
             return None, None
         for msg in reversed(burst):
@@ -402,7 +414,7 @@ class CloudMiniBot(discord.Client):
                             prepared.byte_size,
                             prepared.mime_type,
                         )
-                        return prepared, name
+                        return prepared, msg.discord_id
                 except Exception as exc:
                     logger.warning("Native att.read() failed for %s: %s; falling back to HTTP", name, exc)
 
@@ -424,7 +436,7 @@ class CloudMiniBot(discord.Client):
                         prepared.byte_size,
                         prepared.mime_type,
                     )
-                    return prepared, name
+                    return prepared, msg.discord_id
         return None, None
 
     async def _process_pending(self, channel: discord.abc.Messageable, rt: ChannelRuntime) -> None:
@@ -440,8 +452,8 @@ class CloudMiniBot(discord.Client):
             rt.pending.clear()
             rt.needs_followup_turn = False
 
-            active_image, image_note = await self._prepare_latest_image(burst)
-            rt.timeline.append_user_burst(burst, image_note=image_note)
+            active_image, image_source_id = await self._prepare_latest_image(burst)
+            rt.timeline.append_user_burst(burst, image_source_id=image_source_id)
             api_messages = rt.timeline.build_api_messages(
                 system_prompt=self.config.system_prompt,
                 active_image=active_image,
@@ -456,10 +468,9 @@ class CloudMiniBot(discord.Client):
             rt.last_response_at = time.monotonic()
             spoke_or_acted = await self._apply_llm_result(channel, rt, result, trigger_burst=burst)
 
-            if rt.pending or rt.needs_followup_turn:
-                self._schedule_debounce(channel, rt, self.config.mention_debounce_seconds)
-            elif (
-                spoke_or_acted
+            if (
+                not rt.pending
+                and spoke_or_acted
                 and self.config.enable_silence_followup
                 and rt.mode == "ambient"
                 and rt.silence_count < self.config.max_silence_followups
@@ -483,16 +494,19 @@ class CloudMiniBot(discord.Client):
                     if rt.silence_count >= self.config.max_silence_followups:
                         return
                     rt.silence_count += 1
-                    rt.timeline.append_silence_tick(wait_s)
-                    api_messages = rt.timeline.build_api_messages(system_prompt=self.config.system_prompt)
-                    result = await self._call_llm_with_typing(channel, api_messages, allow_eager_typing=False)
-                    if result is None:
+                    if not rt.timeline.append_silence_tick(wait_s):
                         return
-                    rt.last_response_at = time.monotonic()
-                    acted = await self._apply_llm_result(channel, rt, result, trigger_burst=None)
-                    if rt.pending:
-                        self._schedule_debounce(channel, rt, self.config.mention_debounce_seconds)
-                    elif acted and rt.silence_count < self.config.max_silence_followups:
+                    try:
+                        api_messages = rt.timeline.build_api_messages(system_prompt=self.config.system_prompt)
+                        result = await self._call_llm_with_typing(channel, api_messages, allow_eager_typing=False)
+                        if result is None:
+                            return
+                        rt.last_response_at = time.monotonic()
+                        acted = await self._apply_llm_result(channel, rt, result, trigger_burst=None)
+                    finally:
+                        rt.timeline.discard_silence_tick()
+                        self._resume_pending(channel, rt)
+                    if not rt.pending and acted and rt.silence_count < self.config.max_silence_followups:
                         self._schedule_silence_followup(channel, rt)
             except asyncio.CancelledError:
                 return
@@ -517,6 +531,9 @@ class CloudMiniBot(discord.Client):
             else:
                 result = await self.llm.complete(api_messages, include_tools=tools_on)
             self._last_latency_ms = result.latency_ms
+            if not tools_on and result.tool_call is not None:
+                logger.warning("Dropping tool call from text-only turn")
+                return None
             return result
         except Exception as exc:
             logger.error("CloudMini API request failed: %s", exc)
@@ -553,42 +570,42 @@ class CloudMiniBot(discord.Client):
             max_bubbles=self.config.max_bubbles_per_turn,
         )
         sent_bubbles: list[tuple[int, str]] = []
-        for idx, bubble in enumerate(bubbles):
-            if idx == 0:
-                if self.config.show_typing == "smart":
-                    pace = min(max(len(bubble) * 0.012, 0.2), 0.9)
-                    try:
-                        async with channel.typing():
-                            await asyncio.sleep(pace)
-                    except Exception:
-                        pass
-            else:
-                base_delay = self.config.bubble_delay_seconds
-                pace = min(base_delay * (1.0 + len(bubble) * 0.03), 1.35) if base_delay > 0 else 0.0
-                if pace > 0:
-                    if self.config.show_typing != "off":
+        try:
+            for idx, bubble in enumerate(bubbles):
+                if idx == 0:
+                    if self.config.show_typing == "smart":
+                        pace = min(max(len(bubble) * 0.012, 0.2), 0.9)
                         try:
                             async with channel.typing():
                                 await asyncio.sleep(pace)
                         except Exception:
+                            pass
+                else:
+                    base_delay = self.config.bubble_delay_seconds
+                    pace = min(base_delay * (1.0 + len(bubble) * 0.03), 1.35) if base_delay > 0 else 0.0
+                    if pace > 0:
+                        if self.config.show_typing != "off":
+                            try:
+                                async with channel.typing():
+                                    await asyncio.sleep(pace)
+                            except Exception:
+                                await asyncio.sleep(pace)
+                        else:
                             await asyncio.sleep(pace)
-                    else:
-                        await asyncio.sleep(pace)
-
-            kwargs: dict[str, Any] = {"allowed_mentions": SAFE_MENTIONS}
-            if idx == 0 and reply_target is not None:
-                kwargs["reference"] = reply_target
-                kwargs["mention_author"] = False
-            sent_msg = await channel.send(bubble, **kwargs)
-            rt.remember_discord_message(sent_msg)
-            sent_bubbles.append((sent_msg.id, bubble))
-
-        bot_name = self.user.display_name if self.user else "assistant"
-        rt.timeline.record_assistant_text(
-            cleaned,
-            sent_bubbles=sent_bubbles,
-            author=bot_name,
-        )
+                kwargs: dict[str, Any] = {"allowed_mentions": SAFE_MENTIONS}
+                if idx == 0 and reply_target is not None:
+                    kwargs["reference"] = reply_target
+                    kwargs["mention_author"] = False
+                sent_msg = await channel.send(bubble, **kwargs)
+                rt.remember_discord_message(sent_msg)
+                sent_bubbles.append((sent_msg.id, bubble))
+        finally:
+            if sent_bubbles:
+                rt.timeline.record_assistant_text(
+                    "\n".join(text for _, text in sent_bubbles),
+                    sent_bubbles=sent_bubbles,
+                    author=self.user.display_name if self.user else "assistant",
+                )
         # Skip silence follow-up on bare 1-word greetings, but allow it after real/multi-line replies so self-reacts work.
         short_greetings = {"hi", "hey", "hello", "yo", "sup", "hola", "heya", "ok", "okay", "k", "lol", "lmao"}
         is_bare_greeting = cleaned.lower().strip("!.? ") in short_greetings
@@ -637,12 +654,18 @@ class CloudMiniBot(discord.Client):
                 logger.debug("Refusing edit_message target=%r (ownership/empty check)", target_id)
                 rt.timeline.record_assistant_tool_call("edit_message", tc.arguments, tool_result="ignored")
                 return False
+            if new_text[:2000].strip() == tracked.content.strip():
+                logger.info("Channel %d tool: edit_message(%s -> %s) skipped (no change)", rt.channel_id, target_id, tracked.short_id)
+                rt.timeline.record_assistant_tool_call("edit_message", tc.arguments, tool_result="no_change")
+                return False
             dmsg = rt.discord_messages.get(tracked.discord_id)
             if dmsg is None:
                 rt.timeline.record_assistant_tool_call("edit_message", tc.arguments, tool_result="not_found")
                 return False
             try:
-                await dmsg.edit(content=new_text[:2000], allowed_mentions=SAFE_MENTIONS)
+                edited = await dmsg.edit(content=new_text[:2000], allowed_mentions=SAFE_MENTIONS)
+                if edited is not None:
+                    rt.remember_discord_message(edited)
                 logger.info("Channel %d tool: edit_message(%s -> %s)", rt.channel_id, target_id, tracked.short_id)
                 rt.timeline.update_tracked_content(tracked.short_id, new_text[:2000])
                 rt.timeline.record_assistant_tool_call(
@@ -669,6 +692,7 @@ class CloudMiniBot(discord.Client):
                 rt.cancel_debounce()
                 rt.cancel_silence()
                 rt.pending.clear()
+                rt.discord_messages.clear()
                 rt.timeline.reset()
                 rt.silence_count = 0
             await interaction.response.send_message("Cleared channel context.", ephemeral=True)

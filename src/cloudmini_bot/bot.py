@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -73,6 +74,41 @@ def split_discord_message(text: str, limit: int = 2000) -> list[str]:
         chunks.append(remaining[:cut].rstrip())
         remaining = remaining[cut:].lstrip()
     return [c for c in chunks if c]
+
+
+_STRUCTURED_LINE_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+|\||>\s+)")
+
+
+def split_message_bubbles(
+    text: str,
+    *,
+    split_newlines: bool = True,
+    max_bubbles: int = 5,
+    limit: int = 2000,
+) -> list[str]:
+    """Split casual multi-line chat replies into separate Discord bubbles without breaking code/lists."""
+    if not text:
+        return []
+    if not split_newlines or "```" in text:
+        return split_discord_message(text, limit=limit)
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return split_discord_message(text, limit=limit)
+
+    if any(_STRUCTURED_LINE_RE.match(ln) for ln in lines):
+        return split_discord_message(text, limit=limit)
+
+    cap = max(1, max_bubbles)
+    if len(lines) > cap:
+        grouped = lines[: cap - 1] + ["\n".join(lines[cap - 1 :])]
+    else:
+        grouped = lines
+
+    bubbles: list[str] = []
+    for item in grouped:
+        bubbles.extend(split_discord_message(item, limit=limit))
+    return bubbles
 
 
 @dataclass
@@ -446,37 +482,56 @@ class CloudMiniBot(discord.Client):
         if not cleaned:
             return False
 
-        if self.config.show_typing == "smart":
-            pace = min(max(len(cleaned) * 0.012, 0.25), 1.4)
-            try:
-                async with channel.typing():
-                    await asyncio.sleep(pace)
-            except Exception:
-                pass
-
         reply_target: discord.Message | None = None
         if trigger_burst:
             direct = [m for m in trigger_burst if m.mentioned_bot or m.replied_to_bot]
             if direct and len(trigger_burst) > 1:
                 reply_target = rt.discord_messages.get(direct[-1].discord_id)
 
-        chunks = split_discord_message(cleaned)
-        sent_msg: discord.Message | None = None
-        for idx, chunk in enumerate(chunks):
+        bubbles = split_message_bubbles(
+            cleaned,
+            split_newlines=self.config.split_newline_bubbles,
+            max_bubbles=self.config.max_bubbles_per_turn,
+        )
+        sent_bubbles: list[tuple[int, str]] = []
+        for idx, bubble in enumerate(bubbles):
+            if idx == 0:
+                if self.config.show_typing == "smart":
+                    pace = min(max(len(bubble) * 0.012, 0.2), 0.9)
+                    try:
+                        async with channel.typing():
+                            await asyncio.sleep(pace)
+                    except Exception:
+                        pass
+            else:
+                base_delay = self.config.bubble_delay_seconds
+                pace = min(base_delay * (1.0 + len(bubble) * 0.03), 1.35) if base_delay > 0 else 0.0
+                if pace > 0:
+                    if self.config.show_typing != "off":
+                        try:
+                            async with channel.typing():
+                                await asyncio.sleep(pace)
+                        except Exception:
+                            await asyncio.sleep(pace)
+                    else:
+                        await asyncio.sleep(pace)
+
             kwargs: dict[str, Any] = {"allowed_mentions": SAFE_MENTIONS}
             if idx == 0 and reply_target is not None:
                 kwargs["reference"] = reply_target
                 kwargs["mention_author"] = False
-            sent_msg = await channel.send(chunk, **kwargs)
+            sent_msg = await channel.send(bubble, **kwargs)
             rt.remember_discord_message(sent_msg)
+            sent_bubbles.append((sent_msg.id, bubble))
 
         bot_name = self.user.display_name if self.user else "assistant"
         rt.timeline.record_assistant_text(
             cleaned,
-            discord_id=sent_msg.id if sent_msg else None,
+            sent_bubbles=sent_bubbles,
             author=bot_name,
         )
-        return True
+        # If the model already sent multiple bubbles this turn, don't pile on another silence follow-up.
+        return len(sent_bubbles) <= 1
 
     async def _execute_tool_call(self, rt: ChannelRuntime, tc: ParsedToolCall) -> bool:
         if tc.name == "ignore":

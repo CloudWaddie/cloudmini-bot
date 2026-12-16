@@ -82,17 +82,23 @@ class BotConfig:
     mention_debounce_seconds: float = 0.35
     typing_extend_seconds: float = 1.5
     enable_silence_followup: bool = True
-    silence_followup_seconds: float = 2.5
-    max_silence_followups: int = 2
+    silence_followup_seconds: float = 3.5
+    max_silence_followups: int = 1
 
     enable_tools: bool = True
     enable_vision: bool = True
     enable_custom_emoji_sanitize: bool = True
+    split_newline_bubbles: bool = True
+    max_bubbles_per_turn: int = 5
+    bubble_delay_seconds: float = 0.45
     show_typing: str = "smart"
     sync_slash_commands: bool = True
 
-    temperature: float = 0.9
+    temperature: float = 0.82
     top_p: float = 0.95
+    top_k: int = 64
+    min_p: float = 0.07
+    repetition_penalty: float = 1.08
     max_tokens: int = 180
     max_history_turns: int = 40
     max_prompt_chars: int = 12000
@@ -175,15 +181,21 @@ class BotConfig:
             mention_debounce_seconds=_parse_float(_first_env(src, "MENTION_DEBOUNCE_SECONDS"), 0.35, min_value=0.0),
             typing_extend_seconds=_parse_float(_first_env(src, "TYPING_EXTEND_SECONDS"), 1.5, min_value=0.0),
             enable_silence_followup=_parse_bool(_first_env(src, "ENABLE_SILENCE_FOLLOWUP"), True),
-            silence_followup_seconds=_parse_float(_first_env(src, "SILENCE_FOLLOWUP_SECONDS"), 2.5, min_value=0.5),
-            max_silence_followups=_parse_int(_first_env(src, "MAX_SILENCE_FOLLOWUPS"), 2, min_value=0),
+            silence_followup_seconds=_parse_float(_first_env(src, "SILENCE_FOLLOWUP_SECONDS"), 3.5, min_value=0.5),
+            max_silence_followups=_parse_int(_first_env(src, "MAX_SILENCE_FOLLOWUPS"), 1, min_value=0),
             enable_tools=_parse_bool(_first_env(src, "ENABLE_TOOLS"), True),
             enable_vision=_parse_bool(_first_env(src, "ENABLE_VISION"), True),
             enable_custom_emoji_sanitize=_parse_bool(_first_env(src, "ENABLE_CUSTOM_EMOJI_SANITIZE"), True),
+            split_newline_bubbles=_parse_bool(_first_env(src, "SPLIT_NEWLINE_BUBBLES"), True),
+            max_bubbles_per_turn=_parse_int(_first_env(src, "MAX_BUBBLES_PER_TURN"), 5, min_value=1),
+            bubble_delay_seconds=_parse_float(_first_env(src, "BUBBLE_DELAY_SECONDS"), 0.45, min_value=0.0),
             show_typing=show_typing,
             sync_slash_commands=_parse_bool(_first_env(src, "SYNC_SLASH_COMMANDS"), True),
-            temperature=_parse_float(_first_env(src, "TEMPERATURE"), 0.9, min_value=0.0),
+            temperature=_parse_float(_first_env(src, "TEMPERATURE"), 0.82, min_value=0.0),
             top_p=_parse_float(_first_env(src, "TOP_P"), 0.95, min_value=0.0),
+            top_k=_parse_int(_first_env(src, "TOP_K"), 64, min_value=0),
+            min_p=_parse_float(_first_env(src, "MIN_P"), 0.07, min_value=0.0),
+            repetition_penalty=_parse_float(_first_env(src, "REPETITION_PENALTY"), 1.08, min_value=0.5),
             max_tokens=_parse_int(_first_env(src, "MAX_TOKENS"), 180, min_value=1),
             max_history_turns=_parse_int(_first_env(src, "MAX_HISTORY_TURNS"), 40, min_value=4),
             max_prompt_chars=_parse_int(_first_env(src, "MAX_PROMPT_CHARS"), 12000, min_value=1000),

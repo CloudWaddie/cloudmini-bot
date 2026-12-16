@@ -267,3 +267,42 @@ async def test_silence_cancelled_by_human_and_midflight_interruption_queued() ->
         assert len(calls) == 2
     finally:
         await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_multi_bubble_newline_splitting_and_code_block_preservation() -> None:
+    from cloudmini_bot.bot import split_message_bubbles
+
+    assert split_message_bubbles("well\ndeepseek k3\nis very good") == ["well", "deepseek k3", "is very good"]
+    assert split_message_bubbles("```python\nx = 1\ny = 2\n```") == ["```python\nx = 1\ny = 2\n```"]
+    assert split_message_bubbles("- item one\n- item two") == ["- item one\n- item two"]
+    assert split_message_bubbles("a\nb\nc\nd", max_bubbles=3) == ["a", "b", "c\nd"]
+
+    cfg = _make_cfg(
+        ENABLE_SILENCE_FOLLOWUP="true",
+        SILENCE_FOLLOWUP_SECONDS="0.5",
+        MAX_SILENCE_FOLLOWUPS="1",
+        SPLIT_NEWLINE_BUBBLES="true",
+        BUBBLE_DELAY_SECONDS="0.01",
+    )
+    bot = CloudMiniBot(cfg)
+    try:
+        ch = FakeChannel(123)
+        guild = SimpleNamespace(id=10)
+        bot.llm.complete = AsyncMock(
+            return_value=LLMResult(text="well\ndeepseek k3\nis very good", tool_call=None, latency_ms=25.0)
+        )
+        m1 = FakeDiscordMessage(6001, "wtf", 11, "cloud", ch, guild=guild)
+        await bot.on_message(m1)
+        await asyncio.sleep(0.12)
+
+        assert [m.content for m in ch.sent] == ["well", "deepseek k3", "is very good"]
+        rt = bot._get_runtime(123)
+        # All 3 bubbles are tracked as self messages; "self" resolves to latest bubble.
+        assert rt.timeline.resolve_message("self").discord_id == ch.sent[-1].id
+        assert rt.timeline._by_discord_id[ch.sent[0].id].is_self is True
+        # Because this turn already sent 3 bubbles, silence follow-up should not pile on.
+        await asyncio.sleep(0.6)
+        assert bot.llm.complete.await_count == 1
+    finally:
+        await bot.close()

@@ -109,6 +109,9 @@ async def test_client_headers_retries_and_request_body() -> None:
     body = json.loads(seen_requests[-1].content.decode("utf-8"))
     assert body["model"] == "waddie/cloudmini-3.2-FP8"
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["top_k"] == 64
+    assert body["min_p"] == 0.07
+    assert body["repetition_penalty"] == 1.08
     assert len(body["tools"]) == 3
     assert seen_requests[-1].headers["Authorization"] == "Bearer sk-test"
     assert seen_requests[-1].headers["Modal-Key"] == "mk-1"

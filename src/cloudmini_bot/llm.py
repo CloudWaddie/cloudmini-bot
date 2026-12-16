@@ -285,6 +285,12 @@ class CloudMiniClient:
             "max_tokens": self.config.max_tokens,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        if self.config.top_k > 0:
+            body["top_k"] = self.config.top_k
+        if self.config.min_p > 0.0:
+            body["min_p"] = self.config.min_p
+        if self.config.repetition_penalty != 1.0:
+            body["repetition_penalty"] = self.config.repetition_penalty
         if include_tools:
             body["tools"] = CLOUDMINI_TOOLS
             body["tool_choice"] = "auto"
@@ -297,8 +303,13 @@ class CloudMiniClient:
             try:
                 resp = await self._client.post(self.config.chat_completions_url, json=body)
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
-                if resp.status_code == 400 and "chat_template_kwargs" in body and "chat_template_kwargs" in resp.text:
-                    body = {k: v for k, v in body.items() if k != "chat_template_kwargs"}
+                vllm_only_keys = ("chat_template_kwargs", "top_k", "min_p", "repetition_penalty")
+                if (
+                    resp.status_code == 400
+                    and any(k in body for k in vllm_only_keys)
+                    and any(k in resp.text for k in vllm_only_keys)
+                ):
+                    body = {k: v for k, v in body.items() if k not in vllm_only_keys}
                     resp = await self._client.post(self.config.chat_completions_url, json=body)
                     elapsed_ms = (time.monotonic() - t0) * 1000.0
                 if resp.status_code in self.RETRYABLE_STATUS_CODES and attempt + 1 < attempts:

@@ -218,6 +218,7 @@ class ChannelTimeline:
         content: str,
         *,
         discord_id: int | None = None,
+        sent_bubbles: list[tuple[int, str]] | None = None,
         author: str = "assistant",
         timestamp: float | None = None,
     ) -> TrackedMessage | None:
@@ -226,18 +227,24 @@ class ChannelTimeline:
         self._messages.append({"role": "assistant", "content": content})
 
         tracked: TrackedMessage | None = None
-        if discord_id is not None:
+        items: list[tuple[int, str]] = []
+        if sent_bubbles:
+            items = sent_bubbles
+        elif discord_id is not None:
+            items = [(discord_id, content)]
+
+        for did, bubble_text in items:
             short_id = self._next_short_id()
             tracked = TrackedMessage(
                 short_id=short_id,
-                discord_id=discord_id,
+                discord_id=did,
                 author=author,
-                content=content,
+                content=bubble_text,
                 timestamp=ts,
                 is_self=True,
             )
             self._by_short_id[short_id] = tracked
-            self._by_discord_id[discord_id] = tracked
+            self._by_discord_id[did] = tracked
             self._last_bot_short_id = short_id
 
         self.trim()

@@ -290,7 +290,14 @@ async def test_multi_bubble_newline_splitting_and_code_block_preservation() -> N
         ch = FakeChannel(123)
         guild = SimpleNamespace(id=10)
         bot.llm.complete = AsyncMock(
-            return_value=LLMResult(text="well\ndeepseek k3\nis very good", tool_call=None, latency_ms=25.0)
+            side_effect=[
+                LLMResult(text="well\ndeepseek k3\nis very good", tool_call=None, latency_ms=25.0),
+                LLMResult(
+                    text="",
+                    tool_call=ParsedToolCall(name="react", arguments={"message_id": "self", "emoji": "💀"}),
+                    latency_ms=20.0,
+                ),
+            ]
         )
         m1 = FakeDiscordMessage(6001, "wtf", 11, "cloud", ch, guild=guild)
         await bot.on_message(m1)
@@ -301,9 +308,10 @@ async def test_multi_bubble_newline_splitting_and_code_block_preservation() -> N
         # All 3 bubbles are tracked as self messages; "self" resolves to latest bubble.
         assert rt.timeline.resolve_message("self").discord_id == ch.sent[-1].id
         assert rt.timeline._by_discord_id[ch.sent[0].id].is_self is True
-        # Because this turn already sent 3 bubbles, silence follow-up should not pile on.
+        # Silence follow-up can still fire after a multi-bubble reply to drop a self-skull reaction.
         await asyncio.sleep(0.6)
-        assert bot.llm.complete.await_count == 1
+        assert bot.llm.complete.await_count == 2
+        assert ch.sent[-1].reactions_added == ["💀"]
     finally:
         await bot.close()
 
@@ -356,5 +364,42 @@ async def test_discord_attachment_uses_native_read_and_image_first() -> None:
         # Bare greeting "hello" should NOT schedule a silence follow-up monologue.
         await asyncio.sleep(0.6)
         assert bot.llm.complete.await_count == 1
+    finally:
+        await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_direct_image_question_disables_tools_to_answer() -> None:
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 10, 10)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    class FakeAtt:
+        content_type = "image/png"
+        filename = "ocr.png"
+        url = "https://cdn.discordapp.com/attachments/1/2/ocr.png"
+        size = len(png_bytes)
+
+        async def read(self) -> bytes:
+            return png_bytes
+
+    cfg = _make_cfg(ENABLE_SILENCE_FOLLOWUP="false")
+    bot = CloudMiniBot(cfg)
+    try:
+        ch = FakeChannel(456)
+        guild = SimpleNamespace(id=10)
+        m1 = FakeDiscordMessage(8001, "what does this screenshot say?", 11, "cloud", ch, guild=guild)
+        m1.attachments = [FakeAtt()]
+        bot.llm.complete = AsyncMock(return_value=LLMResult(text="CAPY-7392", tool_call=None, latency_ms=20.0))
+
+        await bot.on_message(m1)
+        await asyncio.sleep(0.08)
+
+        assert bot.llm.complete.await_count == 1
+        assert bot.llm.complete.await_args.kwargs["include_tools"] is False
+        assert ch.sent[0].content == "CAPY-7392"
     finally:
         await bot.close()

@@ -78,6 +78,15 @@ def split_discord_message(text: str, limit: int = 2000) -> list[str]:
 
 
 _STRUCTURED_LINE_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+|\||>\s+)")
+_IMAGE_QUESTION_RE = re.compile(
+    r"(\?|\b(?:what|read|ocr|explain|describe|translate|who|where|how|why|check|tell me|can you see|does this say)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_direct_image_question(burst: list[IncomingMessage]) -> bool:
+    text = " ".join((m.content or "").strip() for m in burst if m.content).strip()
+    return bool(text and _IMAGE_QUESTION_RE.search(text))
 
 
 def split_message_bubbles(
@@ -437,7 +446,9 @@ class CloudMiniBot(discord.Client):
                 active_image=active_image,
             )
 
-            result = await self._call_llm_with_typing(channel, api_messages)
+            # If user asked a direct question about an image, disable tools for this turn so it answers instead of just reacting.
+            use_tools = self.config.enable_tools and not (active_image is not None and is_direct_image_question(burst))
+            result = await self._call_llm_with_typing(channel, api_messages, include_tools=use_tools)
             if result is None:
                 return
 
@@ -495,13 +506,15 @@ class CloudMiniBot(discord.Client):
         api_messages: list[dict[str, Any]],
         *,
         allow_eager_typing: bool = True,
+        include_tools: bool | None = None,
     ) -> LLMResult | None:
+        tools_on = self.config.enable_tools if include_tools is None else include_tools
         try:
             if self.config.show_typing == "always" and allow_eager_typing:
                 async with channel.typing():
-                    result = await self.llm.complete(api_messages, include_tools=self.config.enable_tools)
+                    result = await self.llm.complete(api_messages, include_tools=tools_on)
             else:
-                result = await self.llm.complete(api_messages, include_tools=self.config.enable_tools)
+                result = await self.llm.complete(api_messages, include_tools=tools_on)
             self._last_latency_ms = result.latency_ms
             return result
         except Exception as exc:
@@ -575,10 +588,10 @@ class CloudMiniBot(discord.Client):
             sent_bubbles=sent_bubbles,
             author=bot_name,
         )
-        # Skip silence follow-up if the turn already sent multiple bubbles or a bare short greeting.
+        # Skip silence follow-up on bare 1-word greetings, but allow it after real/multi-line replies so self-reacts work.
         short_greetings = {"hi", "hey", "hello", "yo", "sup", "hola", "heya", "ok", "okay", "k", "lol", "lmao"}
         is_bare_greeting = cleaned.lower().strip("!.? ") in short_greetings
-        return len(sent_bubbles) <= 1 and not is_bare_greeting
+        return not is_bare_greeting
 
     async def _execute_tool_call(self, rt: ChannelRuntime, tc: ParsedToolCall) -> bool:
         if tc.name == "ignore":

@@ -82,7 +82,7 @@ class BotConfig:
     mention_debounce_seconds: float = 0.35
     typing_extend_seconds: float = 1.5
     enable_silence_followup: bool = True
-    silence_followup_seconds: float = 3.5
+    silence_followup_seconds: float = 2.2
     max_silence_followups: int = 1
 
     enable_tools: bool = True
@@ -181,7 +181,7 @@ class BotConfig:
             mention_debounce_seconds=_parse_float(_first_env(src, "MENTION_DEBOUNCE_SECONDS"), 0.35, min_value=0.0),
             typing_extend_seconds=_parse_float(_first_env(src, "TYPING_EXTEND_SECONDS"), 1.5, min_value=0.0),
             enable_silence_followup=_parse_bool(_first_env(src, "ENABLE_SILENCE_FOLLOWUP"), True),
-            silence_followup_seconds=_parse_float(_first_env(src, "SILENCE_FOLLOWUP_SECONDS"), 3.5, min_value=0.5),
+            silence_followup_seconds=_parse_float(_first_env(src, "SILENCE_FOLLOWUP_SECONDS"), 2.2, min_value=0.5),
             max_silence_followups=_parse_int(_first_env(src, "MAX_SILENCE_FOLLOWUPS"), 1, min_value=0),
             enable_tools=_parse_bool(_first_env(src, "ENABLE_TOOLS"), True),
             enable_vision=_parse_bool(_first_env(src, "ENABLE_VISION"), True),

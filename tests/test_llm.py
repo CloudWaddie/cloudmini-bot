@@ -72,7 +72,7 @@ async def test_client_headers_retries_and_request_body() -> None:
         seen_requests.append(request)
         calls += 1
         if calls == 1:
-            return httpx.Response(503, json={"error": "cold waking"})
+            return httpx.Response(524, text="Cloudflare origin timeout")
         return httpx.Response(
             200,
             json={

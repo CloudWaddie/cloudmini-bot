@@ -223,7 +223,7 @@ def parse_chat_completion_response(payload: dict[str, Any], latency_ms: float) -
 class CloudMiniClient:
     """Async OpenAI-compatible HTTP client with cold-start tolerance and retries."""
 
-    RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+    RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 
     def __init__(self, config: BotConfig, *, client: httpx.AsyncClient | None = None) -> None:
         self.config = config

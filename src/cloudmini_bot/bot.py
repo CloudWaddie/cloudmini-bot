@@ -398,8 +398,8 @@ class CloudMiniBot(discord.Client):
             image_attachments=img_atts,
         )
 
-        # In mention mode inside guild channels, record room context without replying yet.
-        if not is_dm and rt.mode == "mention" and not (mentioned_bot or replied_to_bot):
+        one_to_one = is_dm and getattr(message.channel, "type", None) == discord.ChannelType.private
+        if rt.mode == "mention" and not (one_to_one or mentioned_bot or replied_to_bot):
             if rt.pending:
                 rt.pending.append(incoming)
                 return

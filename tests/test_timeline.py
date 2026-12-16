@@ -94,3 +94,34 @@ def test_emoji_and_special_token_sanitization() -> None:
         "<|channel>thought\nsecret<channel|>nah bro :pepecry: keep `:code_token:` ok<turn|>"
     )
     assert cleaned == "nah bro keep `:code_token:` ok"
+
+
+def test_silence_ignore_rollback_and_stale_tool_compaction() -> None:
+    tl = ChannelTimeline(channel_id=9, max_turns=18, max_prompt_chars=4800, idle_reset_seconds=1200.0)
+    # 8 turns where every turn has a [+2s] (no new messages) -> ignore() tick
+    for i in range(8):
+        t = float(100 + i * 10)
+        tl.append_user_burst([IncomingMessage(discord_id=i * 10 + 1, author="cloud", content=f"msg {i}", timestamp=t)])
+        tl.record_assistant_text(f"reply {i}", discord_id=i * 10 + 2, timestamp=t + 1)
+        tl.append_silence_tick(2.2, now=t + 3.2)
+        tl.record_assistant_tool_call("ignore", {}, timestamp=t + 3.5)
+
+    msgs = tl.build_api_messages()
+    # Zero `(no new messages)` or `ignore` bloat should remain!
+    assert len(msgs) == 16
+    assert all(m["role"] in ("user", "assistant") for m in msgs)
+    assert all("(no new messages)" not in str(m.get("content", "")) for m in msgs)
+    # Strict user/assistant alternation
+    assert [m["role"] for m in msgs] == ["user", "assistant"] * 8
+
+
+def test_idle_gap_resets_stale_channel_history() -> None:
+    tl = ChannelTimeline(channel_id=10, idle_reset_seconds=600.0)
+    tl.append_user_burst([IncomingMessage(discord_id=1, author="a", content="old topic", timestamp=1000.0)])
+    tl.record_assistant_text("old reply", discord_id=2, timestamp=1002.0)
+    # 15 minutes later -> resets cleanly
+    tl.append_user_burst([IncomingMessage(discord_id=3, author="a", content="brand new topic", timestamp=1905.0)])
+    msgs = tl.build_api_messages()
+    assert len(msgs) == 1
+    assert "old topic" not in msgs[0]["content"]
+    assert "[+0s] [m1] a: brand new topic" == msgs[0]["content"]

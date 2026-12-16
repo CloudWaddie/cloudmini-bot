@@ -99,9 +99,12 @@ class BotConfig:
     top_k: int = 64
     min_p: float = 0.07
     repetition_penalty: float = 1.08
+    frequency_penalty: float = 0.15
+    presence_penalty: float = 0.10
     max_tokens: int = 180
-    max_history_turns: int = 40
-    max_prompt_chars: int = 12000
+    max_history_turns: int = 18
+    max_prompt_chars: int = 4800
+    idle_reset_minutes: float = 20.0
     max_image_edge: int = 1024
     max_image_bytes: int = 2 * 1024 * 1024
     api_timeout_seconds: float = 150.0
@@ -181,7 +184,7 @@ class BotConfig:
             mention_debounce_seconds=_parse_float(_first_env(src, "MENTION_DEBOUNCE_SECONDS"), 0.35, min_value=0.0),
             typing_extend_seconds=_parse_float(_first_env(src, "TYPING_EXTEND_SECONDS"), 1.5, min_value=0.0),
             enable_silence_followup=_parse_bool(_first_env(src, "ENABLE_SILENCE_FOLLOWUP"), True),
-            silence_followup_seconds=_parse_float(_first_env(src, "SILENCE_FOLLOWUP_SECONDS"), 2.2, min_value=0.5),
+            silence_followup_seconds=_parse_float(_first_env(src, "SILENCE_FOLLOWUP_SECONDS"), 2.2, min_value=0.4),
             max_silence_followups=_parse_int(_first_env(src, "MAX_SILENCE_FOLLOWUPS"), 1, min_value=0),
             enable_tools=_parse_bool(_first_env(src, "ENABLE_TOOLS"), True),
             enable_vision=_parse_bool(_first_env(src, "ENABLE_VISION"), True),
@@ -196,9 +199,12 @@ class BotConfig:
             top_k=_parse_int(_first_env(src, "TOP_K"), 64, min_value=0),
             min_p=_parse_float(_first_env(src, "MIN_P"), 0.07, min_value=0.0),
             repetition_penalty=_parse_float(_first_env(src, "REPETITION_PENALTY"), 1.08, min_value=0.5),
+            frequency_penalty=_parse_float(_first_env(src, "FREQUENCY_PENALTY"), 0.15, min_value=-2.0),
+            presence_penalty=_parse_float(_first_env(src, "PRESENCE_PENALTY"), 0.10, min_value=-2.0),
             max_tokens=_parse_int(_first_env(src, "MAX_TOKENS"), 180, min_value=1),
-            max_history_turns=_parse_int(_first_env(src, "MAX_HISTORY_TURNS"), 40, min_value=4),
-            max_prompt_chars=_parse_int(_first_env(src, "MAX_PROMPT_CHARS"), 12000, min_value=1000),
+            max_history_turns=_parse_int(_first_env(src, "MAX_HISTORY_TURNS"), 18, min_value=4),
+            max_prompt_chars=_parse_int(_first_env(src, "MAX_PROMPT_CHARS"), 4800, min_value=1000),
+            idle_reset_minutes=_parse_float(_first_env(src, "IDLE_RESET_MINUTES"), 20.0, min_value=0.0),
             max_image_edge=_parse_int(_first_env(src, "MAX_IMAGE_EDGE"), 1024, min_value=128),
             max_image_bytes=_parse_int(_first_env(src, "MAX_IMAGE_BYTES"), 2 * 1024 * 1024, min_value=16384),
             api_timeout_seconds=_parse_float(_first_env(src, "API_TIMEOUT_SECONDS"), 150.0, min_value=5.0),

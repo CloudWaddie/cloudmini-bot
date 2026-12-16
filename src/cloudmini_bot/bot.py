@@ -187,6 +187,7 @@ class CloudMiniBot(discord.Client):
                     channel_id,
                     max_turns=self.config.max_history_turns,
                     max_prompt_chars=self.config.max_prompt_chars,
+                    idle_reset_seconds=self.config.idle_reset_minutes * 60.0,
                 ),
                 mode=self.config.respond_mode,
             )

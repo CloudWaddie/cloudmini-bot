@@ -92,12 +92,14 @@ class ChannelTimeline:
         self,
         channel_id: int,
         *,
-        max_turns: int = 40,
-        max_prompt_chars: int = 12000,
+        max_turns: int = 18,
+        max_prompt_chars: int = 4800,
+        idle_reset_seconds: float = 1200.0,
     ) -> None:
         self.channel_id = channel_id
         self.max_turns = max_turns
         self.max_prompt_chars = max_prompt_chars
+        self.idle_reset_seconds = idle_reset_seconds
 
         self._seq: int = 0
         self._tool_call_seq: int = 0
@@ -154,6 +156,15 @@ class ChannelTimeline:
         image_note: str | None = None,
     ) -> str:
         """Append one or more human messages as a CloudMini timeline block."""
+        if (
+            incoming
+            and self.idle_reset_seconds > 0
+            and self._last_event_ts is not None
+            and (incoming[0].timestamp - self._last_event_ts) >= self.idle_reset_seconds
+        ):
+            self.reset()
+
+        self._compact_stale_tool_noise()
         lines: list[str] = []
         for idx, msg in enumerate(incoming):
             short_id = self._next_short_id()
@@ -260,6 +271,17 @@ class ChannelTimeline:
     ) -> None:
         ts = time.time() if timestamp is None else timestamp
         self._last_event_ts = ts
+        # Roll back dead no-op `[+Xs] (no new messages)` -> `ignore()` silence ticks so they never bloat context.
+        if (
+            name == "ignore"
+            and self._messages
+            and self._messages[-1]["role"] == "user"
+            and isinstance(self._messages[-1].get("content"), str)
+            and self._messages[-1]["content"].strip().endswith("(no new messages)")
+            and "\n" not in self._messages[-1]["content"].strip()
+        ):
+            self._messages.pop()
+            return
         self._tool_call_seq += 1
         call_id = f"call_{self._tool_call_seq}"
         self._messages.append(
@@ -352,6 +374,51 @@ class ChannelTimeline:
         while len(self._messages) > 1 and self._messages[0]["role"] != "user":
             self._messages.pop(0)
         return True
+
+    def _compact_stale_tool_noise(self, keep_recent: int = 4) -> None:
+        """Drop old silence-tick tool triplets & stale ignore/react clutter outside recent tail."""
+        if len(self._messages) <= keep_recent:
+            return
+        cutoff = len(self._messages) - keep_recent
+        out: list[dict[str, Any]] = []
+        i = 0
+        while i < len(self._messages):
+            m = self._messages[i]
+            if i < cutoff:
+                # Pattern 1: old pure `(no new messages)` user turn followed by assistant(tool_calls) + tool
+                if (
+                    m["role"] == "user"
+                    and isinstance(m.get("content"), str)
+                    and "(no new messages)" in m["content"]
+                    and "\n" not in m["content"].strip()
+                    and i + 2 < len(self._messages)
+                    and self._messages[i + 1]["role"] == "assistant"
+                    and "tool_calls" in self._messages[i + 1]
+                    and self._messages[i + 2]["role"] == "tool"
+                ):
+                    i += 3
+                    continue
+                # Pattern 2: old standalone assistant(tool_calls) + tool pair
+                if (
+                    m["role"] == "assistant"
+                    and "tool_calls" in m
+                    and i + 1 < len(self._messages)
+                    and self._messages[i + 1]["role"] == "tool"
+                ):
+                    i += 2
+                    continue
+            # Preserve strict user/assistant alternation if compacting placed two user or assistant turns adjacent.
+            if out and out[-1]["role"] == m["role"] and m["role"] in ("user", "assistant"):
+                if isinstance(out[-1].get("content"), str) and isinstance(m.get("content"), str):
+                    out[-1] = {**out[-1], "content": f"{out[-1]['content']}\n{m['content']}"}
+                    i += 1
+                    continue
+            out.append(m)
+            i += 1
+        # Never start history with an orphan assistant/tool turn.
+        while len(out) > 1 and out[0]["role"] != "user":
+            out.pop(0)
+        self._messages = out
 
     def trim(self) -> None:
         while len(self._messages) > self.max_turns:

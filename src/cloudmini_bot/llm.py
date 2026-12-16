@@ -291,6 +291,10 @@ class CloudMiniClient:
             body["min_p"] = self.config.min_p
         if self.config.repetition_penalty != 1.0:
             body["repetition_penalty"] = self.config.repetition_penalty
+        if self.config.frequency_penalty != 0.0:
+            body["frequency_penalty"] = self.config.frequency_penalty
+        if self.config.presence_penalty != 0.0:
+            body["presence_penalty"] = self.config.presence_penalty
         if include_tools:
             body["tools"] = CLOUDMINI_TOOLS
             body["tool_choice"] = "auto"

@@ -79,14 +79,50 @@ def split_discord_message(text: str, limit: int = 2000) -> list[str]:
 
 _STRUCTURED_LINE_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+|\||>\s+)")
 _IMAGE_QUESTION_RE = re.compile(
-    r"(\?|\b(?:what|read|ocr|explain|describe|translate|who|where|how|why|check|tell me|can you see|does this say)\b)",
+    r"(\?|\b(?:what|read|ocr|transcribe|extract|explain|describe|translate|who|where|how|why|check|tell me|can you see|does this say)\b)",
     re.IGNORECASE,
+)
+_REACTION_RE = re.compile(r"\b(?:react(?:ion)?|(?:self[- ])?skull|(?:add|put|drop)\b.{1,40}?\b(?:on|to))\b", re.I)
+_SELF_RE = re.compile(r"\b(?:yourself|your (?:own|last|message|msg|reply)|self[- ]skull|react to self)\b", re.I)
+_TARGET_RE = re.compile(r"\b(?:react(?: with .{1,24}?)? to|(?:add|put|drop)\b.{1,40}?\b(?:on|to))\s+(.+)", re.I)
+_BOT_NAME_RE = re.compile(r"^(?:(?:yo|hey|hi)[ ,]+)?@?(?:mini|cloudmini)\b", re.I)
+_QUESTION_RE = re.compile(r"\?|\b(?:what|which|how|when|where|why|who|can you|could you|explain|tell me|calculate)\b", re.I)
+_STOP_RE = re.compile(r"\b(?:no need (?:for more|to (?:reply|respond))|that['’]?s all|then stop|stop replying)\b", re.I)
+_INTEGER_QUESTION_RE = re.compile(
+    r"(?:what(?:['’]?s| is)|how much is|calculate)\s+([+-]?\d{1,12})\s*"
+    r"(plus|minus|times|[+*×-])\s*([+-]?\d{1,12})[?!. ]*", re.I,
 )
 
 
 def is_direct_image_question(burst: list[IncomingMessage]) -> bool:
     text = " ".join((m.content or "").strip() for m in burst if m.content).strip()
     return bool(text and _IMAGE_QUESTION_RE.search(text))
+
+
+def wants_text(message: IncomingMessage) -> bool:
+    text = message.content.strip()
+    direct = message.mentioned_bot or message.replied_to_bot or _BOT_NAME_RE.search(text)
+    return bool(direct and _QUESTION_RE.search(text) and not (
+        _REACTION_RE.search(text) or re.search(r"\b(?:edit|correct|fix your|ignore|skull)\b", text, re.I)
+    ))
+
+
+def check_arithmetic(message: IncomingMessage, answer: str) -> str:
+    if not wants_text(message):
+        return answer
+    question = _BOT_NAME_RE.sub("", message.content.strip()).lstrip(" ,:")
+    match = _INTEGER_QUESTION_RE.fullmatch(question)
+    if not match:
+        return answer
+    left, op, right = match.groups()
+    a, b = int(left), int(right)
+    if op.lower() in ("plus", "+"):
+        value = a + b
+    elif op.lower() in ("minus", "-"):
+        value = a - b
+    else:
+        value = a * b
+    return answer if answer.rstrip(".! ") == str(value) else str(value)
 
 
 def split_message_bubbles(
@@ -142,6 +178,45 @@ class ChannelRuntime:
             oldest_keys = list(self.discord_messages.keys())[:-200]
             for k in oldest_keys:
                 self.discord_messages.pop(k, None)
+
+    def reaction_target(self, proposed: str, burst: list[IncomingMessage] | None) -> str | None:
+        if not burst:
+            return proposed
+        request = next((m for m in reversed(burst) if _REACTION_RE.search(m.content)), None)
+        if request is not None:
+            text = request.content
+            match = _TARGET_RE.search(text)
+            ids = set(re.findall(r"\bm\d+\b", (match[1] if match else text).lower()))
+            if ids:
+                return ids.pop() if len(ids) == 1 else None
+            if _SELF_RE.search(text) and (not match or re.match(r"(?:your|yourself|self)\b", match[1], re.I)):
+                return "self"
+            visible = self.timeline.visible_messages()
+            parent = next((m for m in visible if m.discord_id == request.reply_to_discord_id), None)
+            if match:
+                target = match[1].casefold().lstrip("@")
+                if re.match(r"^(?:me|myself|my)\b", target):
+                    return next((m.short_id for m in visible if m.discord_id == request.discord_id), None)
+                if not re.match(r"^(?:this|that|it|the message)\b", target):
+                    candidates = [
+                        m for m in visible if not m.is_self and m.discord_id != request.discord_id
+                        and re.match(re.escape(m.author.casefold()) + r"(?=$|[\s'’.,!?:])", target)
+                    ]
+                    if parent in candidates:
+                        return parent.short_id
+                    if not candidates:
+                        return None
+                    if len(candidates) > 1:
+                        owners = [self.discord_messages.get(m.discord_id) for m in candidates]
+                        if not all(owners) or len({msg.author.id for msg in owners if msg}) != 1:
+                            return None
+                    return candidates[-1].short_id
+            if request.reply_to_discord_id is not None:
+                return parent.short_id if parent else None
+        if proposed.strip().lower() == "self":
+            last = self.timeline.last_human_message
+            return last.short_id if last else None
+        return proposed
 
     def cancel_silence(self) -> None:
         if self.silence_task is not None and not self.silence_task.done():
@@ -454,13 +529,19 @@ class CloudMiniBot(discord.Client):
 
             active_image, image_source_id = await self._prepare_latest_image(burst)
             rt.timeline.append_user_burst(burst, image_source_id=image_source_id)
+            image_question = active_image is not None and is_direct_image_question(burst)
+            focus = None
+            if image_question:
+                reads = {m.discord_id for m in burst if re.search(r"\b(?:read|ocr|transcribe|extract)\b", m.content, re.I)}
+                if reads and image_source_id is not None:
+                    focus = reads | {image_source_id}
             api_messages = rt.timeline.build_api_messages(
                 system_prompt=self.config.system_prompt,
                 active_image=active_image,
+                focus_ids=focus,
             )
 
-            # If user asked a direct question about an image, disable tools for this turn so it answers instead of just reacting.
-            use_tools = self.config.enable_tools and not (active_image is not None and is_direct_image_question(burst))
+            use_tools = self.config.enable_tools and not (image_question or wants_text(burst[-1]))
             result = await self._call_llm_with_typing(channel, api_messages, include_tools=use_tools)
             if result is None:
                 return
@@ -471,6 +552,7 @@ class CloudMiniBot(discord.Client):
             if (
                 not rt.pending
                 and spoke_or_acted
+                and not _STOP_RE.search(burst[-1].content)
                 and self.config.enable_silence_followup
                 and rt.mode == "ambient"
                 and rt.silence_count < self.config.max_silence_followups
@@ -555,6 +637,8 @@ class CloudMiniBot(discord.Client):
             result.text,
             strip_shortcodes=self.config.enable_custom_emoji_sanitize,
         )
+        if trigger_burst:
+            cleaned = check_arithmetic(trigger_burst[-1], cleaned)
         if not cleaned:
             return False
 
@@ -608,8 +692,8 @@ class CloudMiniBot(discord.Client):
                 )
         # Skip silence follow-up on bare 1-word greetings, but allow it after real/multi-line replies so self-reacts work.
         short_greetings = {"hi", "hey", "hello", "yo", "sup", "hola", "heya", "ok", "okay", "k", "lol", "lmao"}
-        is_bare_greeting = cleaned.lower().strip("!.? ") in short_greetings
-        return not is_bare_greeting
+        brief = cleaned.lower().strip("!.? ")
+        return brief not in short_greetings and not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", brief)
 
     async def _execute_tool_call(
         self,
@@ -624,18 +708,9 @@ class CloudMiniBot(discord.Client):
             return False
 
         if tc.name == "react":
-            target_id = str(tc.arguments.get("message_id", ""))
+            target_id = rt.reaction_target(str(tc.arguments.get("message_id", "")), trigger_burst)
             emoji = normalize_reaction_emoji(str(tc.arguments.get("emoji", "")))
-            tracked = rt.timeline.resolve_message(target_id)
-            if target_id.strip().lower() == "self" and trigger_burst:
-                burst_low = " ".join(m.content.lower() for m in trigger_burst)
-                explicit_self = any(
-                    kw in burst_low
-                    for kw in ("self", "yourself", "your own", "own message", "your last", "your msg")
-                )
-                if not explicit_self and rt.timeline.last_human_message is not None:
-                    tracked = rt.timeline.last_human_message
-                    target_id = tracked.short_id
+            tracked = rt.timeline.resolve_message(target_id) if target_id else None
             if emoji is None or tracked is None:
                 logger.debug("Skipping invalid react target=%r emoji=%r", target_id, tc.arguments.get("emoji"))
                 rt.timeline.record_assistant_tool_call("react", tc.arguments, tool_result="ignored")

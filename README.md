@@ -1,18 +1,20 @@
 # cloudmini-bot
 
-Non-sequential, multimodal Discord bot built for **CloudMini 3.2** (`waddie/cloudmini-3.2-FP8`) and packaged as a zero-exposed-port Docker worker for **Coolify**.
+Non-sequential, multimodal Discord bot for **CloudMini 3.x**, packaged as a zero-exposed-port Docker worker for **Coolify**. The CloudMini endpoint accepts the existing `waddie/cloudmini-3.2-FP8` alias for 3.3.
 
 ## Features
 
 - **Native non-sequential group-chat timeline:** Coalesces rapid bursts into `[+Xs] [mK] author (replying to mJ): content` blocks with rolling context bounds (`MAX_HISTORY_TURNS`, `MAX_PROMPT_CHARS`).
-- **Native CloudMini 3.2 tools:**
-  - `react(message_id, emoji)` — reacts to any recent message (`mK`) or its own last message (`"self"`).
+- **Native CloudMini tools:**
+  - `react(message_id, emoji)` — resolves explicit visible IDs, author names and reply links. Ambiguous names or missing targets are skipped. Silence ticks and explicit self-reaction requests can target the last bot bubble.
   - `edit_message(message_id, new_content)` — edits one of its own previous messages (ownership-enforced).
   - `ignore()` — stays silent when a side conversation doesn't need a reply, without flashing a ghost typing indicator in `SHOW_TYPING=smart` mode.
   - Supports both OpenAI structured `tool_calls` (vLLM `--tool-call-parser gemma4`) and a raw Gemma 4 `<|tool_call>...<tool_call|>` fallback parser.
 - **Human-paced multi-bubble delivery:** Splits casual multi-line replies into separate Discord messages with typing indicators between them (`SPLIT_NEWLINE_BUBBLES=true`), while preserving code blocks and markdown lists intact.
 - **Silence continuation & double-texting:** Sends `[+Xs] (no new messages)` after speaking or reacting (up to `MAX_SILENCE_FOLLOWUPS`, cancelled immediately when any human starts typing or sends a message).
 - **Multimodal vision:** Downloads and resizes image attachments/embeds (including first-frame animated GIFs) with Pillow and sends at most 1 active image per request to stay within vLLM's `image: 1` limit.
+- **Focused replies:** Direct questions normally use text-only generation. Explicit read/OCR requests omit older chat from that request without erasing it. The bot checks standalone, directed two-integer sums, differences and products before posting.
+- **Short-term recall:** When trimming by row count, the bot can carry forward up to two short human reminders or corrections from the oldest group. They stay within the character budget and expire as the window advances. Nothing is written to disk.
 - **Mid-flight interruption queueing:** Messages that arrive while inference is running are queued into the immediate follow-up turn.
 - **Safe by default:** Never pings `@everyone`, `@here`, or roles; runs as non-root UID 1000; exposes **zero ports** (no `EXPOSE`, no HTTP server).
 - **Slash commands:** `/mode`, `/reset`, `/status`, and `/ping`.

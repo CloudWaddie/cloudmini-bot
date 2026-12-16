@@ -22,6 +22,10 @@ DISCORD_CUSTOM_EMOJI_RE = re.compile(r"<a?:([a-zA-Z0-9_]{1,32}):\d+>")
 SHORTCODE_EMOJI_RE = re.compile(r"(?<!\S):([a-zA-Z0-9_]{2,32}):(?!\S)")
 CODE_SEGMENT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
 MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+CONTEXT_ANCHOR_RE = re.compile(
+    r"\b(?:remember (?:that |our |my |the )|small change|correction:|actually[, ]|moved to |changed to |is now )",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -74,16 +78,12 @@ def sanitize_outgoing_text(text: str, *, strip_shortcodes: bool = True) -> str:
     out = out.split("<turn|>")[0].split("<eos>")[0]
     out = DISCORD_CUSTOM_EMOJI_RE.sub("", out)
 
-    if strip_shortcodes:
-        parts = CODE_SEGMENT_RE.split(out)
-        for i in range(0, len(parts), 2):
+    parts = CODE_SEGMENT_RE.split(out)
+    for i in range(0, len(parts), 2):
+        if strip_shortcodes:
             parts[i] = SHORTCODE_EMOJI_RE.sub("", parts[i])
-        out = "".join(parts)
-
-    cleaned_lines = [MULTI_SPACE_RE.sub(" ", ln).strip() for ln in out.splitlines()]
-    out = "\n".join(cleaned_lines)
-    out = re.sub(r"\n{3,}", "\n\n", out).strip()
-    return out
+        parts[i] = re.sub(r"\n{3,}", "\n\n", MULTI_SPACE_RE.sub(" ", parts[i]))
+    return "".join(parts).strip()
 
 
 class ChannelTimeline:
@@ -171,6 +171,8 @@ class ChannelTimeline:
         ):
             self.reset()
 
+        if self._messages and self._messages[-1].get("name") == "ignore" and self._messages[-1]["role"] == "tool":
+            del self._messages[-2:]
         self._compact_stale_tool_noise()
         lines: list[str] = []
         entries = []
@@ -346,15 +348,22 @@ class ChannelTimeline:
         if key.isdigit():
             key = f"m{key}"
         target = self.last_bot_message if key == "self" else self._by_short_id.get(key)
-        if target and any(target is e for m in self._messages for e in m.get("_entries", [])):
+        if target and any(target is e for e in self.visible_messages()):
             return target
         return None
+
+    def visible_messages(self) -> list[TrackedMessage]:
+        return [
+            entry for message in self._messages for entry in message.get("_entries", [])
+            if isinstance(entry, TrackedMessage)
+        ]
 
     def build_api_messages(
         self,
         *,
         system_prompt: str = "",
         active_image: PreparedImage | None = None,
+        focus_ids: set[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Return OpenAI-format messages with at most one active image on the latest user turn."""
         out: list[dict[str, Any]] = []
@@ -363,13 +372,16 @@ class ChannelTimeline:
 
         visible: set[str] = set()
         previous: float | None = None
-        for idx, stored in enumerate(self._messages):
+        history = self._messages if focus_ids is None else self._messages[-1:]
+        for idx, stored in enumerate(history):
             msg = {k: v for k, v in stored.items() if not k.startswith("_")}
-            is_last = idx == len(self._messages) - 1
+            is_last = idx == len(history) - 1
             image_id = stored.get("_image_id") if is_last and active_image is not None else None
             lines = []
             for entry in stored.get("_entries", []):
                 if not isinstance(entry, TrackedMessage):
+                    continue
+                if focus_ids is not None and entry.discord_id not in focus_ids:
                     continue
                 if not entry.is_self:
                     ref = entry.reply_to_short_id
@@ -380,7 +392,9 @@ class ChannelTimeline:
                 msg["content"] = "\n".join(lines)[:self.max_prompt_chars]
             if "_time" in stored:
                 previous = stored["_time"] if previous is None else max(previous, stored["_time"])
-            retained = image_id is None or any(e.discord_id == image_id for e in stored["_entries"])
+            retained = image_id is None or any(
+                e.discord_id == image_id and e.short_id in visible for e in stored["_entries"]
+            )
             if is_last and active_image is not None and msg["role"] == "user" and retained:
                 out.append(
                     {
@@ -405,7 +419,7 @@ class ChannelTimeline:
                 total += len(json.dumps(m["tool_calls"], ensure_ascii=False))
         return total
 
-    def _drop_oldest_group(self) -> bool:
+    def _drop_oldest_group(self, *, keep_context: bool = False) -> bool:
         """Drop the oldest logical turn group without breaking tool_call/tool pairs."""
         next_user = next(
             (i for i, m in enumerate(self._messages) if i and m["role"] == "user" and not m.get("_silence")),
@@ -413,6 +427,20 @@ class ChannelTimeline:
         )
         if next_user is None:
             return False
+        if keep_context and self._estimate_chars() <= self.max_prompt_chars:
+            anchors = [
+                e for e in self._messages[0].get("_entries", [])
+                if self._seq - int(e.short_id[1:]) <= 32 and len(e.content) <= 160
+                and "?" not in e.content and CONTEXT_ANCHOR_RE.search(e.content)
+            ][-2:]
+            if anchors:
+                following = self._messages[next_user]
+                prefix = "\n".join(self._line(e, None, None) for e in anchors)
+                self._messages[next_user] = {
+                    **following,
+                    "_entries": anchors + following["_entries"],
+                    "content": prefix + "\n" + following["content"],
+                }
         del self._messages[:next_user]
         return True
 
@@ -464,7 +492,7 @@ class ChannelTimeline:
 
     def trim(self) -> None:
         while len(self._messages) > self.max_turns:
-            if not self._drop_oldest_group():
+            if not self._drop_oldest_group(keep_context=True):
                 break
         while len(self._messages) > 1 and self._estimate_chars() > self.max_prompt_chars:
             if not self._drop_oldest_group():

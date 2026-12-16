@@ -86,6 +86,16 @@ _REACTION_RE = re.compile(r"\b(?:react(?:ion)?|(?:self[- ])?skull|(?:add|put|dro
 _SELF_RE = re.compile(r"\b(?:yourself|your (?:own|last|message|msg|reply)|self[- ]skull|react to self)\b", re.I)
 _TARGET_RE = re.compile(r"\b(?:react(?: with .{1,24}?)? to|(?:add|put|drop)\b.{1,40}?\b(?:on|to))\s+(.+)", re.I)
 _BOT_NAME_RE = re.compile(r"^(?:(?:yo|hey|hi)[ ,]+)?@?(?:mini|cloudmini)\b", re.I)
+_TEASE_RE = re.compile(
+    r"(?:(?:bro|mate|be honest)[, ]+)?(?:(?:are|r) )?(?:you|u) "
+    r"(?:actually |really |fully )?(?:cooked|washed|broken|stupid|dumb|autistic|a clown|a bot in denial|taking the piss)"
+    r"(?: (?:bro|mate|lmao|lol|fr))?[?!. ]*(?:💀|😭)?",
+    re.I,
+)
+_NO_BRAIN_RE = re.compile(
+    r"do (?:you|u) (?:even )?(?:have a brain|think before (?:you|u) (?:speak|type)|read before (?:you|u) reply)[?!. ]*",
+    re.I,
+)
 _QUESTION_RE = re.compile(r"\?|\b(?:what|which|how|when|where|why|who|can you|could you|explain|tell me|calculate)\b", re.I)
 _STOP_RE = re.compile(r"\b(?:no need (?:for more|to (?:reply|respond))|that['’]?s all|then stop|stop replying)\b", re.I)
 _INTEGER_QUESTION_RE = re.compile(
@@ -97,6 +107,25 @@ _INTEGER_QUESTION_RE = re.compile(
 def is_direct_image_question(burst: list[IncomingMessage]) -> bool:
     text = " ".join((m.content or "").strip() for m in burst if m.content).strip()
     return bool(text and _IMAGE_QUESTION_RE.search(text))
+
+
+def deadpan_reply(message: IncomingMessage, *, private: bool, display_name: str) -> str | None:
+    text = message.content.strip()
+    if message.image_urls or message.image_attachments:
+        return None
+    addressed = _BOT_NAME_RE.match(text)
+    if not (addressed or message.mentioned_bot or message.replied_to_bot or private):
+        return None
+    if message.mentioned_bot and display_name and text.startswith("@" + display_name):
+        text = text[len(display_name) + 1:]
+    elif addressed:
+        text = text[addressed.end():]
+    text = " ".join(text.lstrip(" ,:").split())
+    if _TEASE_RE.fullmatch(text):
+        return "yes"
+    if _NO_BRAIN_RE.fullmatch(text):
+        return "no"
+    return None
 
 
 def wants_text(message: IncomingMessage) -> bool:
@@ -529,6 +558,22 @@ class CloudMiniBot(discord.Client):
 
             active_image, image_source_id = await self._prepare_latest_image(burst)
             rt.timeline.append_user_burst(burst, image_source_id=image_source_id)
+            if len(burst) == 1 and not self.config.system_prompt:
+                joke = deadpan_reply(
+                    burst[0],
+                    private=getattr(channel, "type", None) == discord.ChannelType.private,
+                    display_name=self.user.display_name if self.user else "",
+                )
+                if joke:
+                    rt.last_response_at = time.monotonic()
+                    await self._apply_llm_result(channel, rt, LLMResult(joke, None, 0), trigger_burst=burst)
+                    if (
+                        not rt.pending and rt.last_typing_at < rt.last_response_at
+                        and self.config.enable_tools and self.config.enable_silence_followup
+                        and self.config.max_silence_followups > 0
+                    ):
+                        self._schedule_silence_followup(channel, rt, skull_only=True)
+                    return
             image_question = active_image is not None and is_direct_image_question(burst)
             focus = None
             if image_question:
@@ -563,6 +608,8 @@ class CloudMiniBot(discord.Client):
         self,
         channel: discord.abc.Messageable,
         rt: ChannelRuntime,
+        *,
+        skull_only: bool = False,
     ) -> None:
         rt.cancel_silence()
         wait_s = self.config.silence_followup_seconds
@@ -579,6 +626,11 @@ class CloudMiniBot(discord.Client):
                     if not rt.timeline.append_silence_tick(wait_s):
                         return
                     try:
+                        if skull_only:
+                            await self._execute_tool_call(
+                                rt, ParsedToolCall("react", {"message_id": "self", "emoji": "💀"})
+                            )
+                            return
                         api_messages = rt.timeline.build_api_messages(system_prompt=self.config.system_prompt)
                         result = await self._call_llm_with_typing(channel, api_messages, allow_eager_typing=False)
                         if result is None:

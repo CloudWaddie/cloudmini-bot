@@ -6,6 +6,8 @@ Only allow channels where participants consent to forwarding messages and images
 
 ## Features
 
+- **Deadpan replies:** When someone teases mini directly with a short standalone question, the client can answer `yes` or `no` and react to its own reply with 💀 after the silence delay. This works in mention mode without opening the door to extra messages. Typing, a new message, the reaction cooldown, or disabling tools or silence follow-ups suppresses the skull. A custom `SYSTEM_PROMPT` bypasses this shortcut.
+
 - **Native non-sequential group-chat timeline:** Coalesces rapid bursts into `[+Xs] [mK] author (replying to mJ): content` blocks with rolling context bounds (`MAX_HISTORY_TURNS`, `MAX_PROMPT_CHARS`).
 - **Native cloudmini tools:**
   - `react(message_id, emoji)` — resolves explicit visible IDs, author names and reply links. Ambiguous names or missing targets are skipped. Silence ticks and explicit self-reaction requests can target the last bot bubble.

@@ -10,11 +10,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import discord
+import httpx
 from discord import app_commands
 
 from .config import BotConfig
 from .llm import CloudMiniClient, LLMResult, ParsedToolCall
-from .media import PreparedImage, fetch_and_prepare_image, is_image_attachment
+from .media import PreparedImage, encode_image_bytes, fetch_and_prepare_image, is_image_attachment
 from .timeline import ChannelTimeline, IncomingMessage, sanitize_outgoing_text
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,12 @@ class CloudMiniBot(discord.Client):
 
         self.config = config
         self.llm = CloudMiniClient(config)
+        # Dedicated headerless client for downloading external embed images (never sends API keys).
+        self._media_http = httpx.AsyncClient(
+            headers={"User-Agent": "cloudmini-bot/1.0"},
+            timeout=httpx.Timeout(connect=15.0, read=25.0, write=15.0, pool=15.0),
+            follow_redirects=True,
+        )
         self.tree = app_commands.CommandTree(self)
         self._channels: dict[int, ChannelRuntime] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -194,19 +201,21 @@ class CloudMiniBot(discord.Client):
                 return False
         return True
 
-    def _extract_image_urls(self, message: discord.Message) -> list[tuple[str, str]]:
+    def _extract_image_sources(self, message: discord.Message) -> tuple[list[Any], list[tuple[str, str]]]:
         if not self.config.enable_vision:
-            return []
-        found: list[tuple[str, str]] = []
+            return [], []
+        attachments: list[Any] = []
+        urls: list[tuple[str, str]] = []
         for att in message.attachments:
             if is_image_attachment(att.content_type, att.filename):
-                found.append((att.url, att.filename or "image"))
+                attachments.append(att)
+                urls.append((att.url, att.filename or "image"))
         for emb in message.embeds:
             if emb.image and emb.image.url:
-                found.append((emb.image.url, "embed_image"))
+                urls.append((emb.image.url, "embed_image"))
             elif emb.thumbnail and emb.thumbnail.url and emb.type == "image":
-                found.append((emb.thumbnail.url, "embed_thumbnail"))
-        return found
+                urls.append((emb.thumbnail.url, "embed_thumbnail"))
+        return attachments, urls
 
     def _resolve_mentions(self, message: discord.Message) -> str:
         text = message.content or ""
@@ -252,6 +261,7 @@ class CloudMiniBot(discord.Client):
                 task.cancel()
         if self._background_tasks:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        await self._media_http.aclose()
         await self.llm.close()
         await super().close()
 
@@ -301,6 +311,7 @@ class CloudMiniBot(discord.Client):
             ):
                 replied_to_bot = True
 
+        img_atts, img_urls = self._extract_image_sources(message)
         incoming = IncomingMessage(
             discord_id=message.id,
             author=message.author.display_name or message.author.name,
@@ -309,7 +320,8 @@ class CloudMiniBot(discord.Client):
             reply_to_discord_id=reply_to_id,
             mentioned_bot=mentioned_bot,
             replied_to_bot=replied_to_bot,
-            image_urls=self._extract_image_urls(message),
+            image_urls=img_urls,
+            image_attachments=img_atts,
         )
 
         # In mention mode inside guild channels, record room context without replying yet.
@@ -359,16 +371,49 @@ class CloudMiniBot(discord.Client):
         if not self.config.enable_vision:
             return None, None
         for msg in reversed(burst):
+            # Prefer Discord's native attachment reader (authenticated cleanly, zero API-key leak).
+            if msg.image_attachments:
+                att = msg.image_attachments[-1]
+                name = getattr(att, "filename", None) or "image"
+                try:
+                    if getattr(att, "size", 0) <= 12 * 1024 * 1024:
+                        raw = await att.read()
+                        prepared = encode_image_bytes(
+                            raw,
+                            max_edge=self.config.max_image_edge,
+                            max_bytes=self.config.max_image_bytes,
+                            source_name=name,
+                        )
+                        logger.info(
+                            "Prepared Discord attachment %s (%dx%d, %d bytes, %s)",
+                            name,
+                            prepared.width,
+                            prepared.height,
+                            prepared.byte_size,
+                            prepared.mime_type,
+                        )
+                        return prepared, name
+                except Exception as exc:
+                    logger.warning("Native att.read() failed for %s: %s; falling back to HTTP", name, exc)
+
             if msg.image_urls:
                 url, name = msg.image_urls[-1]
                 prepared = await fetch_and_prepare_image(
-                    self.llm.http_client,
+                    self._media_http,
                     url,
                     max_edge=self.config.max_image_edge,
                     max_bytes=self.config.max_image_bytes,
                     source_name=name,
                 )
                 if prepared is not None:
+                    logger.info(
+                        "Prepared external image %s (%dx%d, %d bytes, %s)",
+                        name,
+                        prepared.width,
+                        prepared.height,
+                        prepared.byte_size,
+                        prepared.mime_type,
+                    )
                     return prepared, name
         return None, None
 
@@ -530,8 +575,10 @@ class CloudMiniBot(discord.Client):
             sent_bubbles=sent_bubbles,
             author=bot_name,
         )
-        # If the model already sent multiple bubbles this turn, don't pile on another silence follow-up.
-        return len(sent_bubbles) <= 1
+        # Skip silence follow-up if the turn already sent multiple bubbles or a bare short greeting.
+        short_greetings = {"hi", "hey", "hello", "yo", "sup", "hola", "heya", "ok", "okay", "k", "lol", "lmao"}
+        is_bare_greeting = cleaned.lower().strip("!.? ") in short_greetings
+        return len(sent_bubbles) <= 1 and not is_bare_greeting
 
     async def _execute_tool_call(self, rt: ChannelRuntime, tc: ParsedToolCall) -> bool:
         if tc.name == "ignore":

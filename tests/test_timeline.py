@@ -84,7 +84,8 @@ def test_active_image_only_attached_to_latest_user_turn() -> None:
     msgs = tl.build_api_messages(active_image=img)
     assert isinstance(msgs[0]["content"], str)
     assert isinstance(msgs[-1]["content"], list)
-    assert msgs[-1]["content"][1]["image_url"]["url"] == "data:image/png;base64,AAAA"
+    assert msgs[-1]["content"][0]["image_url"]["url"] == "data:image/png;base64,AAAA"
+    assert msgs[-1]["content"][1]["type"] == "text"
 
 
 def test_emoji_and_special_token_sanitization() -> None:

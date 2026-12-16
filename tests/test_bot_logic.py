@@ -306,3 +306,55 @@ async def test_multi_bubble_newline_splitting_and_code_block_preservation() -> N
         assert bot.llm.complete.await_count == 1
     finally:
         await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_discord_attachment_uses_native_read_and_image_first() -> None:
+    import io
+    from PIL import Image
+
+    img = Image.new("RGB", (120, 80), (40, 120, 200))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    class FakeAttachment:
+        def __init__(self) -> None:
+            self.content_type = "image/png"
+            self.filename = "screen.png"
+            self.url = "https://cdn.discordapp.com/attachments/1/2/screen.png"
+            self.size = len(png_bytes)
+            self.read_called = False
+
+        async def read(self) -> bytes:
+            self.read_called = True
+            return png_bytes
+
+    cfg = _make_cfg(ENABLE_SILENCE_FOLLOWUP="true", SILENCE_FOLLOWUP_SECONDS="0.5", MAX_SILENCE_FOLLOWUPS="1")
+    bot = CloudMiniBot(cfg)
+    try:
+        ch = FakeChannel(321)
+        guild = SimpleNamespace(id=10)
+        att = FakeAttachment()
+        m1 = FakeDiscordMessage(7001, "", 11, "cloud", ch, guild=guild)
+        m1.attachments = [att]
+        bot.llm.complete = AsyncMock(return_value=LLMResult(text="hello", tool_call=None, latency_ms=25.0))
+
+        await bot.on_message(m1)
+        await asyncio.sleep(0.08)
+
+        assert att.read_called is True
+        assert "Authorization" not in bot._media_http.headers
+        sent_msgs = bot.llm.complete.await_args.args[0]
+        content_parts = sent_msgs[-1]["content"]
+        assert isinstance(content_parts, list)
+        assert content_parts[0]["type"] == "image_url"
+        assert content_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert content_parts[1]["type"] == "text"
+        assert "[image:" not in content_parts[1]["text"]
+
+        # Bare greeting "hello" should NOT schedule a silence follow-up monologue.
+        await asyncio.sleep(0.6)
+        assert bot.llm.complete.await_count == 1
+    finally:
+        await bot.close()

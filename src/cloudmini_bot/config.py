@@ -94,7 +94,7 @@ class BotConfig:
     show_typing: str = "smart"
     sync_slash_commands: bool = True
 
-    temperature: float = 0.82
+    temperature: float = 0.75
     top_p: float = 0.95
     top_k: int = 64
     min_p: float = 0.07
@@ -191,7 +191,7 @@ class BotConfig:
             bubble_delay_seconds=_parse_float(_first_env(src, "BUBBLE_DELAY_SECONDS"), 0.45, min_value=0.0),
             show_typing=show_typing,
             sync_slash_commands=_parse_bool(_first_env(src, "SYNC_SLASH_COMMANDS"), True),
-            temperature=_parse_float(_first_env(src, "TEMPERATURE"), 0.82, min_value=0.0),
+            temperature=_parse_float(_first_env(src, "TEMPERATURE"), 0.75, min_value=0.0),
             top_p=_parse_float(_first_env(src, "TOP_P"), 0.95, min_value=0.0),
             top_k=_parse_int(_first_env(src, "TOP_K"), 64, min_value=0),
             min_p=_parse_float(_first_env(src, "MIN_P"), 0.07, min_value=0.0),

@@ -45,6 +45,7 @@ class IncomingMessage:
     mentioned_bot: bool = False
     replied_to_bot: bool = False
     image_urls: list[tuple[str, str]] = field(default_factory=list)
+    image_attachments: list[Any] = field(default_factory=list)
 
 
 def sanitize_author_name(name: str) -> str:
@@ -164,15 +165,14 @@ class ChannelTimeline:
 
             author = sanitize_author_name(msg.author)
             body = format_discord_text(msg.content)
+            has_img = bool(msg.image_attachments or msg.image_urls)
             if not body:
-                if msg.image_urls:
-                    body = f"[image: {msg.image_urls[0][1]}]"
-                elif image_note and idx == len(incoming) - 1:
-                    body = f"[image: {image_note}]"
+                if image_note and idx == len(incoming) - 1:
+                    body = "look at this"
+                elif has_img:
+                    body = "[shared an image]"
                 else:
                     body = "[attachment]"
-            elif msg.image_urls and idx == len(incoming) - 1 and image_note:
-                body = f"{body} [image: {image_note}]"
 
             delta = self._delta_tag(msg.timestamp)
             reply_part = f" (replying to {reply_short})" if reply_short else ""
@@ -325,8 +325,8 @@ class ChannelTimeline:
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": str(msg["content"])},
                             {"type": "image_url", "image_url": {"url": active_image.data_url}},
+                            {"type": "text", "text": str(msg["content"])},
                         ],
                     }
                 )

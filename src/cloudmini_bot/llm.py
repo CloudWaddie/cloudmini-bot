@@ -16,11 +16,6 @@ from .config import BotConfig
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_IDENTITY = (
-    "your name is cloudmini. your nickname is mini. you were made by cloudwaddie. "
-    "always write those names in lowercase. only introduce yourself when asked."
-)
-
 # Exact CloudMini 3.2 CLEAN_TOOLS schema.
 CLOUDMINI_TOOLS: list[dict[str, Any]] = [
     {
@@ -284,9 +279,8 @@ class CloudMiniClient:
         *,
         include_tools: bool = True,
     ) -> LLMResult:
-        if messages and messages[0]["role"] not in ("system", "developer"):
-            prompt = self.config.system_prompt or DEFAULT_IDENTITY
-            messages = [{"role": "system", "content": prompt}, *messages]
+        if self.config.system_prompt and messages and messages[0]["role"] not in ("system", "developer"):
+            messages = [{"role": "system", "content": self.config.system_prompt}, *messages]
         body: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,

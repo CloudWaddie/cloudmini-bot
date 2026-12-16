@@ -33,7 +33,7 @@ Non-sequential, multimodal Discord bot for **cloudmini 3.x**, packaged as a zero
 | `CLOUDMINI_API_URL` | Yes | `https://cloudmini.cloudwaddie.com/v1` | Aliases: `OPENAI_BASE_URL`, `API_URL` (trailing `/v1` optional) |
 | `CLOUDMINI_API_KEY` | Yes | — | Aliases: `OPENAI_API_KEY`, `API_KEY` |
 | `CLOUDMINI_MODEL` | No | `waddie/cloudmini-3.2-FP8` | Aliases: `OPENAI_MODEL`, `MODEL` |
-| `SYSTEM_PROMPT` | No | *(blank)* | Defaults to `cloudmini`, also called `mini`, made by `cloudwaddie`. A custom prompt replaces this identity. |
+| `SYSTEM_PROMPT` | No | *(blank)* | No system message unless you explicitly supply a prompt. |
 | `RESPOND_MODE` | No | `ambient` | `ambient` (full group chat) or `mention` (`@mention` / replies / DMs only) |
 | `ALLOWED_CHANNEL_IDS` | No | *(all visible)* | Comma-separated channel IDs (threads inherit parent channel ID) |
 | `ALLOWED_GUILD_IDS` | No | *(all visible)* | Comma-separated server IDs |

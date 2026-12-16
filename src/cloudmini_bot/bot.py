@@ -595,6 +595,7 @@ class CloudMiniBot(discord.Client):
 
     async def _execute_tool_call(self, rt: ChannelRuntime, tc: ParsedToolCall) -> bool:
         if tc.name == "ignore":
+            logger.info("Channel %d tool: ignore()", rt.channel_id)
             rt.timeline.record_assistant_tool_call("ignore", {}, tool_result="ok")
             return False
 
@@ -612,6 +613,7 @@ class CloudMiniBot(discord.Client):
                 return False
             try:
                 await dmsg.add_reaction(emoji)
+                logger.info("Channel %d tool: react(%s -> %s, %s)", rt.channel_id, target_id, tracked.short_id, emoji)
                 rt.timeline.record_assistant_tool_call(
                     "react",
                     {"message_id": target_id, "emoji": emoji},
@@ -640,6 +642,7 @@ class CloudMiniBot(discord.Client):
                 return False
             try:
                 await dmsg.edit(content=new_text[:2000], allowed_mentions=SAFE_MENTIONS)
+                logger.info("Channel %d tool: edit_message(%s -> %s)", rt.channel_id, target_id, tracked.short_id)
                 rt.timeline.update_tracked_content(tracked.short_id, new_text[:2000])
                 rt.timeline.record_assistant_tool_call(
                     "edit_message",

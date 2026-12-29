@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import discord
@@ -16,6 +18,19 @@ from discord import app_commands
 from .config import BotConfig
 from .llm import CloudMiniClient, LLMResult, ParsedToolCall
 from .media import PreparedImage, encode_image_bytes, fetch_and_prepare_image, is_image_attachment
+from .memes import (
+    DiscoveryResult,
+    MemeDiscoverer,
+    MemeLibrary,
+    MemeTemplate,
+    describe_template,
+    derive_tags,
+    is_gif_attachment,
+    render_meme,
+    safe_filename,
+    sanitize_meme_text,
+    upload_template_id,
+)
 from .timeline import ChannelTimeline, IncomingMessage, sanitize_outgoing_text
 
 logger = logging.getLogger(__name__)
@@ -102,10 +117,17 @@ _INTEGER_QUESTION_RE = re.compile(
     r"(?:what(?:['’]?s| is)|how much is|calculate)\s+([+-]?\d{1,12})\s*"
     r"(plus|minus|times|[+*×-])\s*([+-]?\d{1,12})[?!. ]*", re.I,
 )
+_MEME_REQUEST_RE = re.compile(
+    r"\b(?:make|create|send|generate|caption|add|turn)\b.{0,40}\b(?:meme|gif|template)\b"
+    r"|\b(?:meme|gif)\s+this\b|\bcaption\s+this\b",
+    re.I,
+)
 
 
 def is_direct_image_question(burst: list[IncomingMessage]) -> bool:
     text = " ".join((m.content or "").strip() for m in burst if m.content).strip()
+    if _MEME_REQUEST_RE.search(text):
+        return False
     return bool(text and _IMAGE_QUESTION_RE.search(text))
 
 
@@ -132,7 +154,9 @@ def wants_text(message: IncomingMessage) -> bool:
     text = message.content.strip()
     direct = message.mentioned_bot or message.replied_to_bot or _BOT_NAME_RE.search(text)
     return bool(direct and _QUESTION_RE.search(text) and not (
-        _REACTION_RE.search(text) or re.search(r"\b(?:edit|correct|fix your|ignore|skull)\b", text, re.I)
+        _REACTION_RE.search(text)
+        or _MEME_REQUEST_RE.search(text)
+        or re.search(r"\b(?:edit|correct|fix your|ignore|skull)\b", text, re.I)
     ))
 
 
@@ -199,6 +223,7 @@ class ChannelRuntime:
     silence_count: int = 0
     last_response_at: float = 0.0
     last_typing_at: float = 0.0
+    last_meme_at: float = 0.0
     needs_followup_turn: bool = False
 
     def remember_discord_message(self, msg: discord.Message) -> None:
@@ -280,6 +305,18 @@ class CloudMiniBot(discord.Client):
         self._channels: dict[int, ChannelRuntime] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._last_latency_ms: float | None = None
+        self.memes: MemeLibrary | None = None
+        self._discoverer: MemeDiscoverer | None = None
+        if config.enable_memes:
+            try:
+                self.memes = MemeLibrary(config.meme_library_dir, max_templates=config.meme_max_templates)
+                self._discoverer = MemeDiscoverer(self.memes, config, self._media_http)
+            except Exception as exc:
+                logger.warning("Meme library unavailable (%s); memes disabled", exc)
+                self.memes = None
+                self._discoverer = None
+        self._discovery_lock = asyncio.Lock()
+        self._meme_messages: dict[int, str] = {}
         self._register_slash_commands()
 
     def _get_runtime(self, channel_id: int) -> ChannelRuntime:
@@ -356,6 +393,12 @@ class CloudMiniBot(discord.Client):
                 logger.info("Synced %d slash command(s)", len(synced))
             except Exception as exc:
                 logger.warning("Slash command sync failed: %s", exc)
+        if (
+            self.config.enable_memes
+            and self.config.meme_discovery_enabled
+            and self._discoverer is not None
+        ):
+            self._track_task(asyncio.create_task(self._meme_discovery_loop()))
 
     async def on_ready(self) -> None:
         assert self.user is not None
@@ -397,6 +440,13 @@ class CloudMiniBot(discord.Client):
         rt.last_typing_at = time.monotonic()
         rt.cancel_silence()
 
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        if self.user is not None and payload.user_id == self.user.id:
+            return
+        template_id = self._meme_messages.get(payload.message_id)
+        if template_id and self.memes is not None:
+            self.memes.record_reaction(template_id)
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
             return
@@ -409,6 +459,11 @@ class CloudMiniBot(discord.Client):
         rt.remember_discord_message(message)
         rt.cancel_silence()
         rt.silence_count = 0
+
+        if self.config.enable_memes and self.config.meme_auto_ingest and self.memes is not None:
+            for att in message.attachments:
+                if is_gif_attachment(getattr(att, "content_type", None), getattr(att, "filename", None)):
+                    self._track_task(asyncio.create_task(self._ingest_gif_attachment(att, message)))
 
         is_dm = message.guild is None
         mentioned_bot = self.user is not None and self.user in message.mentions
@@ -683,7 +738,9 @@ class CloudMiniBot(discord.Client):
     ) -> bool:
         """Execute a tool call or send text. Returns True if bot spoke/acted (eligible for silence loop)."""
         if result.tool_call is not None:
-            return await self._execute_tool_call(rt, result.tool_call, trigger_burst=trigger_burst)
+            return await self._execute_tool_call(
+                rt, result.tool_call, trigger_burst=trigger_burst, channel=channel
+            )
 
         cleaned = sanitize_outgoing_text(
             result.text,
@@ -753,7 +810,11 @@ class CloudMiniBot(discord.Client):
         tc: ParsedToolCall,
         *,
         trigger_burst: list[IncomingMessage] | None = None,
+        channel: discord.abc.Messageable | None = None,
     ) -> bool:
+        if tc.name == "make_meme":
+            return await self._execute_make_meme(rt, tc, trigger_burst=trigger_burst, channel=channel)
+
         if tc.name == "ignore":
             logger.info("Channel %d tool: ignore()", rt.channel_id)
             rt.timeline.record_assistant_tool_call("ignore", {}, tool_result="ok")
@@ -832,6 +893,199 @@ class CloudMiniBot(discord.Client):
 
         return False
 
+    @staticmethod
+    def _split_meme_texts(raw: str, slot_count: int, *, max_chars: int = 80) -> list[str]:
+        parts = [sanitize_meme_text(part, max_chars=max_chars) for part in str(raw or "").split("|")]
+        parts = [part for part in parts if part]
+        if not parts:
+            return []
+        if slot_count <= 1:
+            return [" ".join(parts)[:max_chars]]
+        return parts[:slot_count]
+
+    def _render_template_gif(self, template: MemeTemplate, texts: list[str]) -> bytes | None:
+        if self.memes is None:
+            return None
+        return render_meme(
+            self.memes.path_for(template),
+            template.slots,
+            texts,
+            max_width=self.config.meme_render_max_width,
+            max_bytes=self.config.meme_max_bytes,
+            font_path=self.config.meme_font_path,
+        )
+
+    async def _discover_memes(
+        self,
+        *,
+        max_new: int | None = None,
+        describe: bool = True,
+    ) -> DiscoveryResult:
+        if self._discoverer is None or self.memes is None:
+            return DiscoveryResult()
+        async with self._discovery_lock:
+            result = await self._discoverer.discover(max_new=max_new)
+        if describe and result.templates and self.config.meme_auto_describe:
+            limit = self.config.meme_describe_max_per_cycle
+            for template in result.templates[:limit]:
+                try:
+                    raw = await asyncio.to_thread(self.memes.path_for(template).read_bytes)
+                except OSError:
+                    continue
+                description, tags = await describe_template(
+                    self.llm,
+                    raw,
+                    fallback_name=template.name,
+                    fallback_tags=template.tags,
+                )
+                if description != template.name or tags != template.tags:
+                    self.memes.update_metadata(template.id, description=description, tags=tags)
+        return result
+
+    async def _meme_discovery_loop(self) -> None:
+        try:
+            await asyncio.sleep(self.config.meme_discovery_initial_delay_seconds)
+            while True:
+                try:
+                    result = await self._discover_memes()
+                    if result.added or result.errors:
+                        logger.info(
+                            "Meme discovery cycle: +%d added, %d skipped, %d errors (library=%d)",
+                            result.added,
+                            result.skipped,
+                            result.errors,
+                            len(self.memes) if self.memes else 0,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Meme discovery cycle failed")
+                await asyncio.sleep(self.config.meme_discovery_interval_minutes * 60.0)
+        except asyncio.CancelledError:
+            return
+
+    async def _ingest_gif_attachment(self, attachment: Any, message: discord.Message) -> None:
+        if self.memes is None:
+            return
+        try:
+            if getattr(attachment, "size", 0) > self.config.meme_max_download_bytes:
+                return
+            raw = await attachment.read()
+        except Exception as exc:
+            logger.debug("GIF attachment read failed: %s", exc)
+            return
+        filename = getattr(attachment, "filename", None) or "gif"
+        name = Path(filename).stem[:60] or "uploaded gif"
+        caption = sanitize_meme_text(message.content or "", max_chars=120)
+        template = await asyncio.to_thread(
+            self.memes.add,
+            template_id=upload_template_id(raw),
+            name=name,
+            description=caption or name,
+            tags=derive_tags(f"{name} {caption}"),
+            source="upload",
+            source_id="",
+            gif_bytes=raw,
+            box_count=2,
+            max_width=self.config.meme_max_width,
+            max_duration=self.config.meme_max_duration_seconds,
+            max_bytes=self.config.meme_template_max_bytes,
+        )
+        if template is None:
+            return
+        logger.info("Auto-ingested GIF template %s (%s)", template.id, template.name)
+        if self.config.meme_auto_describe:
+            description, tags = await describe_template(
+                self.llm,
+                raw,
+                fallback_name=template.name,
+                fallback_tags=template.tags,
+            )
+            self.memes.update_metadata(template.id, description=description, tags=tags)
+
+    async def _execute_make_meme(
+        self,
+        rt: ChannelRuntime,
+        tc: ParsedToolCall,
+        *,
+        trigger_burst: list[IncomingMessage] | None,
+        channel: discord.abc.Messageable | None,
+    ) -> bool:
+        if not self.config.enable_memes or self.memes is None or channel is None:
+            rt.timeline.record_assistant_tool_call("make_meme", tc.arguments, tool_result="disabled")
+            return False
+        template_ref = str(tc.arguments.get("template", "")).strip()
+        raw_text = str(tc.arguments.get("text", "")).strip()
+        if not template_ref or not raw_text:
+            rt.timeline.record_assistant_tool_call("make_meme", tc.arguments, tool_result="invalid")
+            return False
+        explicit = any(_MEME_REQUEST_RE.search(m.content or "") for m in (trigger_burst or []))
+        now = time.monotonic()
+        if not explicit and (now - rt.last_meme_at) < self.config.meme_cooldown_seconds:
+            logger.info("Channel %d make_meme skipped (cooldown)", rt.channel_id)
+            rt.timeline.record_assistant_tool_call("make_meme", tc.arguments, tool_result="cooldown")
+            return False
+        template = self.memes.resolve(template_ref)
+        if template is None:
+            await self._discover_memes(max_new=min(4, self.config.meme_discovery_max_new), describe=False)
+            template = self.memes.resolve(template_ref)
+        if template is None:
+            fallback = self.memes.search("", limit=1)
+            template = fallback[0] if fallback else None
+        if template is None:
+            rt.timeline.record_assistant_tool_call("make_meme", tc.arguments, tool_result="no_template")
+            return False
+        texts = self._split_meme_texts(raw_text, len(template.slots), max_chars=self.config.meme_max_text_chars)
+        if not texts:
+            rt.timeline.record_assistant_tool_call("make_meme", tc.arguments, tool_result="invalid")
+            return False
+        try:
+            gif_bytes = await asyncio.to_thread(self._render_template_gif, template, texts)
+        except Exception as exc:
+            logger.warning("Meme render failed for %s: %s", template.id, exc)
+            gif_bytes = None
+        if not gif_bytes:
+            rt.timeline.record_assistant_tool_call("make_meme", tc.arguments, tool_result="render_error")
+            return False
+        filename = f"{safe_filename(template.name)}.gif"
+        try:
+            sent = await channel.send(
+                content=None,
+                file=discord.File(io.BytesIO(gif_bytes), filename=filename),
+                allowed_mentions=SAFE_MENTIONS,
+            )
+        except Exception as exc:
+            logger.warning("Failed to send meme GIF %s: %s", template.id, exc)
+            rt.timeline.record_assistant_tool_call("make_meme", tc.arguments, tool_result="send_error")
+            return False
+        rt.last_meme_at = time.monotonic()
+        rt.remember_discord_message(sent)
+        self._meme_messages[sent.id] = template.id
+        if len(self._meme_messages) > 500:
+            for key in list(self._meme_messages)[:100]:
+                self._meme_messages.pop(key, None)
+        self.memes.record_use(template.id)
+        summary = " / ".join(texts)
+        rt.timeline.record_assistant_tool_call(
+            "make_meme",
+            {"template": template.id, "text": raw_text},
+            tool_result="ok",
+        )
+        rt.timeline.record_assistant_text(
+            f'[sent a meme GIF: {template.name} — "{summary}"]',
+            sent_bubbles=[(sent.id, f"[sent a meme GIF: {template.name}]")],
+            author=self.user.display_name if self.user else "assistant",
+        )
+        logger.info("Channel %d tool: make_meme(%s, %s)", rt.channel_id, template.id, texts)
+        return True
+
+    @staticmethod
+    def _can_manage(interaction: discord.Interaction) -> bool:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            return True
+        perms = interaction.user.guild_permissions
+        return bool(perms.manage_channels or perms.manage_guild or perms.administrator)
+
     def _register_slash_commands(self) -> None:
         @self.tree.command(name="reset", description="Clear cloudmini's rolling memory for this channel")
         async def cmd_reset(interaction: discord.Interaction) -> None:
@@ -882,10 +1136,12 @@ class CloudMiniBot(discord.Client):
             tools_s = "on" if self.config.enable_tools else "off"
             vis_s = "on" if self.config.enable_vision else "off"
             sil_s = "on" if self.config.enable_silence_followup else "off"
+            meme_s = f"on ({len(self.memes)} templates)" if self.memes is not None else "off"
             lines = [
                 f"**Model:** `{self.config.model}`",
                 f"**Mode:** `{rt.mode}`",
                 f"**Tools:** `{tools_s}` | **Vision:** `{vis_s}` | **Silence loop:** `{sil_s}`",
+                f"**Memes:** `{meme_s}`",
                 f"**Channel turns in memory:** `{rt.timeline.turn_count}`",
                 f"**Last API latency:** `{lat}`",
             ]
@@ -906,3 +1162,152 @@ class CloudMiniBot(discord.Client):
                     f"API check failed after **{ms:.0f} ms** (`{detail}`).",
                     ephemeral=True,
                 )
+
+        @self.tree.command(name="meme", description="Make a meme GIF from the template library")
+        @app_commands.describe(
+            text="Caption text; separate slots with | (top | bottom)",
+            template="Template id or search phrase (optional)",
+        )
+        async def cmd_meme(
+            interaction: discord.Interaction,
+            text: str,
+            template: str | None = None,
+        ) -> None:
+            if not self.config.enable_memes or self.memes is None:
+                await interaction.response.send_message("Meme generation is disabled.", ephemeral=True)
+                return
+            await interaction.response.defer()
+            resolved = self.memes.resolve(template or "")
+            if resolved is None:
+                await self._discover_memes(max_new=min(4, self.config.meme_discovery_max_new), describe=False)
+                resolved = self.memes.resolve(template or "")
+            if resolved is None:
+                await interaction.followup.send(
+                    "No meme templates available yet. Try again in a bit or add one with /meme-add.",
+                    ephemeral=True,
+                )
+                return
+            texts = self._split_meme_texts(text, len(resolved.slots), max_chars=self.config.meme_max_text_chars)
+            if not texts:
+                await interaction.followup.send("Give me some text to put on the meme.", ephemeral=True)
+                return
+            try:
+                gif_bytes = await asyncio.to_thread(self._render_template_gif, resolved, texts)
+            except Exception as exc:
+                logger.warning("Slash meme render failed for %s: %s", resolved.id, exc)
+                gif_bytes = None
+            if not gif_bytes:
+                await interaction.followup.send("Couldn't render that meme.", ephemeral=True)
+                return
+            self.memes.record_use(resolved.id)
+            sent = await interaction.followup.send(
+                file=discord.File(io.BytesIO(gif_bytes), filename=f"{safe_filename(resolved.name)}.gif"),
+                allowed_mentions=SAFE_MENTIONS,
+            )
+            if interaction.channel is not None and sent is not None:
+                rt = self._get_runtime(interaction.channel.id)
+                rt.remember_discord_message(sent)
+                self._meme_messages[sent.id] = resolved.id
+                rt.timeline.record_assistant_text(
+                    f'[sent a meme GIF: {resolved.name} — "{" / ".join(texts)}"]',
+                    sent_bubbles=[(sent.id, f"[sent a meme GIF: {resolved.name}]")],
+                    author=self.user.display_name if self.user else "assistant",
+                )
+
+        @self.tree.command(name="meme-add", description="Add a GIF as a meme template")
+        @app_commands.describe(gif="GIF attachment to use as a template", name="Optional template name")
+        async def cmd_meme_add(
+            interaction: discord.Interaction,
+            gif: discord.Attachment,
+            name: str | None = None,
+        ) -> None:
+            if not self.config.enable_memes or self.memes is None:
+                await interaction.response.send_message("Meme generation is disabled.", ephemeral=True)
+                return
+            if not self._can_manage(interaction):
+                await interaction.response.send_message(
+                    "You need Manage Channels permission to add meme templates.",
+                    ephemeral=True,
+                )
+                return
+            if not is_gif_attachment(gif.content_type, gif.filename):
+                await interaction.response.send_message("Attach a GIF file to add as a template.", ephemeral=True)
+                return
+            if gif.size > self.config.meme_max_download_bytes:
+                await interaction.response.send_message("That GIF is too large to add.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            try:
+                raw = await gif.read()
+            except Exception as exc:
+                await interaction.followup.send(f"Couldn't read that GIF: {exc}", ephemeral=True)
+                return
+            template_name = sanitize_meme_text(name or Path(gif.filename or "gif").stem, max_chars=60)
+            template = await asyncio.to_thread(
+                self.memes.add,
+                template_id=upload_template_id(raw),
+                name=template_name or "uploaded gif",
+                description=template_name,
+                tags=derive_tags(template_name),
+                source="upload",
+                source_id="",
+                gif_bytes=raw,
+                box_count=2,
+                max_width=self.config.meme_max_width,
+                max_duration=self.config.meme_max_duration_seconds,
+                max_bytes=self.config.meme_template_max_bytes,
+            )
+            if template is None:
+                await interaction.followup.send(
+                    "Couldn't add that GIF (duplicate, invalid, or library full).",
+                    ephemeral=True,
+                )
+                return
+            if self.config.meme_auto_describe:
+                description, tags = await describe_template(
+                    self.llm,
+                    raw,
+                    fallback_name=template.name,
+                    fallback_tags=template.tags,
+                )
+                self.memes.update_metadata(template.id, description=description, tags=tags)
+            await interaction.followup.send(
+                f"Added template `{template.id}` — **{template.name}**.",
+                ephemeral=True,
+            )
+
+        @self.tree.command(name="memes", description="Search or list meme templates")
+        @app_commands.describe(query="Optional search phrase")
+        async def cmd_memes(interaction: discord.Interaction, query: str | None = None) -> None:
+            if self.memes is None:
+                await interaction.response.send_message("Meme generation is disabled.", ephemeral=True)
+                return
+            results = self.memes.search(query or "", limit=10)
+            if not results:
+                await interaction.response.send_message("No templates found.", ephemeral=True)
+                return
+            lines = [
+                f"`{tpl.id}` — **{tpl.name}** ({len(tpl.slots)} slot{'s' if len(tpl.slots) != 1 else ''})"
+                + (f": {tpl.description}" if tpl.description and tpl.description != tpl.name else "")
+                for tpl in results
+            ]
+            await interaction.response.send_message("\n".join(lines)[:2000], ephemeral=True)
+
+        @self.tree.command(name="meme-discover", description="Fetch fresh meme templates now")
+        async def cmd_meme_discover(interaction: discord.Interaction) -> None:
+            if not self.config.enable_memes or self.memes is None:
+                await interaction.response.send_message("Meme generation is disabled.", ephemeral=True)
+                return
+            if not self._can_manage(interaction):
+                await interaction.response.send_message(
+                    "You need Manage Channels permission to run meme discovery.",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.defer(ephemeral=True)
+            result = await self._discover_memes()
+            await interaction.followup.send(
+                f"Discovery done: **+{result.added}** added, {result.skipped} skipped, "
+                f"{result.errors} errors. Library has **{len(self.memes)}** templates.",
+                ephemeral=True,
+            )

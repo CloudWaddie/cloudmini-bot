@@ -16,11 +16,12 @@ Non-sequential, multimodal Discord bot for **cloudmini 3.x**, packaged as a zero
 - **Human-paced multi-bubble delivery:** Splits casual multi-line replies into separate Discord messages with typing indicators between them (`SPLIT_NEWLINE_BUBBLES=true`), while preserving code blocks and markdown lists intact.
 - **Silence continuation & double-texting:** Sends `[+Xs] (no new messages)` after speaking or reacting (up to `MAX_SILENCE_FOLLOWUPS`, cancelled immediately when any human starts typing or sends a message).
 - **Multimodal vision:** Downloads and resizes image attachments/embeds (including first-frame animated GIFs) with Pillow and sends at most 1 active image per request to stay within vLLM's `image: 1` limit.
+- **Custom meme GIFs (keyless):** `make_meme` tool and `/meme` command overlay captions on animated GIF templates with Pillow. Templates are discovered live from Imgflip's free animated list and Reddit GIFs via meme-api.com (with Reddit's public JSON as fallback) — no API keys. New templates are auto-described with the existing vision model, deduped by perceptual hash, and stored in a local library (`MEME_LIBRARY_DIR`). GIFs posted in chat are auto-ingested as templates, `/meme-add` adds one manually, `/memes` searches the library, and `/meme-discover` triggers a discovery cycle. Reactions on sent memes boost templates in search. Ambient memes are rate-limited by `MEME_COOLDOWN_SECONDS`; explicit requests bypass it. Requires `ffmpeg` (MP4→GIF) and a bold font in the image; mount a volume at `/app/data` to persist the library.
 - **Focused replies:** Direct questions normally use text-only generation. Explicit read/OCR requests omit older chat from that request without erasing it. The bot checks standalone, directed two-integer sums, differences and products before posting.
 - **Short-term recall:** When trimming by row count, the bot can carry forward up to two short human reminders or corrections from the oldest group. They stay within the character budget and expire as the window advances. Nothing is written to disk.
 - **Mid-flight interruption queueing:** Messages that arrive while inference is running are queued into the immediate follow-up turn.
 - **Safe by default:** Never pings `@everyone`, `@here`, or roles; runs as non-root UID 1000; exposes **zero ports** (no `EXPOSE`, no HTTP server).
-- **Slash commands:** `/mode`, `/reset`, `/status`, and `/ping`.
+- **Slash commands:** `/mode`, `/reset`, `/status`, `/ping`, `/meme`, `/meme-add`, `/memes`, and `/meme-discover`.
 
 ## Coolify Deployment
 
@@ -41,8 +42,18 @@ Non-sequential, multimodal Discord bot for **cloudmini 3.x**, packaged as a zero
 | `ALLOWED_GUILD_IDS` | No | *(all visible)* | Comma-separated server IDs |
 | `ALLOW_DMS` | No | `true` | Allow direct messages |
 | `SHOW_TYPING` | No | `smart` | `smart` (only when sending text), `always`, or `off` |
-| `ENABLE_TOOLS` | No | `true` | Enable `react`, `edit_message`, `ignore` |
+| `ENABLE_TOOLS` | No | `true` | Enable `react`, `edit_message`, `ignore`, `make_meme` |
 | `ENABLE_VISION` | No | `true` | Enable image attachment/embed vision |
+| `ENABLE_MEMES` | No | `true` | Enable meme GIF templates, discovery, and `make_meme` |
+| `MEME_LIBRARY_DIR` | No | `data/memes` | Template library directory (mount a volume at `/app/data` in Docker) |
+| `MEME_DISCOVERY_ENABLED` | No | `true` | Run the background discovery loop |
+| `MEME_DISCOVERY_INTERVAL_MINUTES` | No | `180` | Minutes between discovery cycles |
+| `MEME_SOURCES` | No | `imgflip,reddit` | Comma-separated keyless sources |
+| `MEME_REDDIT_SUBREDDITS` | No | `MemeTemplatesOfficial,reactiongifs` | Subreddits scanned for GIF templates |
+| `MEME_COOLDOWN_SECONDS` | No | `120` | Per-channel cooldown for unprompted memes |
+| `MEME_AUTO_DESCRIBE` | No | `true` | Describe new templates with the vision model |
+| `MEME_AUTO_INGEST` | No | `true` | Auto-add GIFs posted in chat as templates |
+| `MEME_MAX_BYTES` | No | `900000` | Rendered GIF size cap |
 | `ENABLE_SILENCE_FOLLOWUP` | No | `true` | Enable `[+Xs] (no new messages)` follow-up loop |
 | `MODAL_PROXY_KEY` / `MODAL_PROXY_SECRET` | No | *(unset)* | Only needed if calling Modal directly instead of the Cloudflare Worker |
 

@@ -71,9 +71,39 @@ CLOUDMINI_TOOLS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "make_meme",
+            "description": (
+                "Create and send a custom meme GIF by putting text on a meme template. "
+                "Use when someone asks for a meme/GIF or when a template fits the moment."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "template": {
+                        "type": "string",
+                        "description": (
+                            "Template id from the meme library (like 'imgflip:171218846') "
+                            "or a short search phrase like 'confused monkey'."
+                        ),
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": (
+                            "Caption text for the template slots, top to bottom, separated by ' | '. "
+                            "Example: 'when the code compiles | ship it'."
+                        ),
+                    },
+                },
+                "required": ["template", "text"],
+            },
+        },
+    },
 ]
 
-VALID_TOOL_NAMES = frozenset({"react", "edit_message", "ignore"})
+VALID_TOOL_NAMES = frozenset({"react", "edit_message", "ignore", "make_meme"})
 
 _GEMMA4_TOOL_RE = re.compile(
     r"<\|tool_call>call:([a-zA-Z_][a-zA-Z0-9_]*)\{(.*)\}<tool_call\|>(?:<\|tool_response>)?",
@@ -156,6 +186,18 @@ def _validate_tool_call(name: str, args: Any) -> ParsedToolCall | None:
         return ParsedToolCall(
             name="edit_message",
             arguments={"message_id": mid, "new_content": new_content},
+        )
+    if name == "make_meme":
+        template = str(args.get("template", "")).strip()
+        text = args.get("text")
+        if not template or not isinstance(text, str):
+            return None
+        text = text.strip()
+        if not text:
+            return None
+        return ParsedToolCall(
+            name="make_meme",
+            arguments={"template": template, "text": text},
         )
     return None
 

@@ -114,7 +114,13 @@ async def test_client_headers_retries_and_request_body() -> None:
     assert body["repetition_penalty"] == 1.08
     assert body["frequency_penalty"] == 0.15
     assert body["presence_penalty"] == 0.10
-    assert len(body["tools"]) == 3
+    assert len(body["tools"]) == 4
+    assert {tool["function"]["name"] for tool in body["tools"]} == {
+        "react",
+        "edit_message",
+        "ignore",
+        "make_meme",
+    }
     assert seen_requests[-1].headers["Authorization"] == "Bearer sk-test"
     assert seen_requests[-1].headers["Modal-Key"] == "mk-1"
 
